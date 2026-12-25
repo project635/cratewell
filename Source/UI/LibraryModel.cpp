@@ -125,7 +125,7 @@ std::unique_ptr<FolderNode> LibraryModel::buildFolders (const juce::StringArray&
                 {
                     auto n = std::make_unique<FolderNode>();
                     n->name = part;
-                    n->path = at->path + (at->path.endsWith (juce::File::getSeparatorString()) ? "" : juce::File::getSeparatorString()) + part;
+                    n->path = at->path + (at->path.endsWith (juce::File::getSeparatorString()) ? juce::String() : juce::String (juce::File::getSeparatorString())) + part;
                     at->children.push_back (std::move (n));
                     child = std::prev (at->children.end());
                 }
