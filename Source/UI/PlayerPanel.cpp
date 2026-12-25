@@ -29,7 +29,7 @@ PlayerPanel::~PlayerPanel() { ++*request; worker.removeAllJobs (true, 5000); }
 
 void PlayerPanel::clear()
 {
-    ++*request; player.clear(); sample = {}; playable = false; peaks.clear(); notes.clear();
+    ++*request; player.clear(); sample = {}; playable = false; peaks.clear(); loading = false;
     half.setVisible (false); twice.setVisible (false); playButton.setEnabled (false);
     setPlaying (false); repaint();
 }
@@ -44,46 +44,52 @@ void PlayerPanel::updateDetails (const Sample& s)
 void PlayerPanel::show (const Sample& s, bool play)
 {
     const int ticket = ++*request;
-    peaks.clear(); notes.clear();
-    updateDetails (s);
-    playable = player.load (s);
-    playButton.setEnabled (playable);
+    peaks.clear(); playable = false; loading = true;
+    playButton.setEnabled (false);
+    updateDetails (Sample (s));
+    setPlaying (false);
+    player.load (sample, [this, ticket, play] (bool ok)
+    {
+        loading = false; playable = ok;
+        playButton.setEnabled (ok);
+        if (ok && ! sample.isMidi()) readPeaks (ticket);
+        if (ok && play) { player.play (true); setPlaying (true); }
+        repaint();
+    });
+}
 
-    if (playable && s.isMidi()) notes = readMidiNotes (juce::File (s.path));
-    else if (playable)
-        worker.addJob ([path = s.path, ticket, latest = request, weak = juce::WeakReference<PlayerPanel> (this)]
+void PlayerPanel::readPeaks (int ticket)
+{
+    worker.addJob ([path = sample.path(), ticket, latest = request, weak = juce::WeakReference<PlayerPanel> (this)]
+    {
+        // Read the detailed waveform off the message thread; give up if another file was chosen.
+        juce::AudioFormatManager formats; registerFormats (formats);
+        std::unique_ptr<juce::AudioFormatReader> r (formats.createReaderFor (juce::File (path)));
+        if (r == nullptr) return;
+        constexpr int buckets = 2000;
+        std::vector<juce::Range<float>> out ((size_t) buckets, juce::Range<float> (2, 2));
+        const int channels = std::min (2, (int) r->numChannels), block = 65536;
+        juce::AudioBuffer<float> b (channels, block);
+        for (juce::int64 pos = 0; pos < r->lengthInSamples; pos += block)
         {
-            // Read the detailed waveform off the message thread; give up if another file was chosen.
-            juce::AudioFormatManager formats; registerFormats (formats);
-            std::unique_ptr<juce::AudioFormatReader> r (formats.createReaderFor (juce::File (path)));
-            if (r == nullptr) return;
-            constexpr int buckets = 2000;
-            std::vector<juce::Range<float>> out ((size_t) buckets, juce::Range<float> (2, 2));
-            const int channels = std::min (2, (int) r->numChannels), block = 65536;
-            juce::AudioBuffer<float> b (channels, block);
-            for (juce::int64 pos = 0; pos < r->lengthInSamples; pos += block)
+            if (*latest != ticket) return;
+            const auto n = (int) std::min<juce::int64> (block, r->lengthInSamples - pos);
+            r->read (&b, 0, n, pos, true, true);
+            for (int i = 0; i < n; ++i)
             {
-                if (*latest != ticket) return;
-                const auto n = (int) std::min<juce::int64> (block, r->lengthInSamples - pos);
-                r->read (&b, 0, n, pos, true, true);
-                for (int i = 0; i < n; ++i)
+                auto& o = out[(size_t) ((pos + i) * buckets / r->lengthInSamples)];
+                for (int c = 0; c < channels; ++c)
                 {
-                    auto& o = out[(size_t) ((pos + i) * buckets / r->lengthInSamples)];
-                    for (int c = 0; c < channels; ++c)
-                    {
-                        const auto v = juce::jlimit (-1.0f, 1.0f, b.getReadPointer (c)[i]);
-                        o = o.getStart() > 1.5f ? juce::Range<float> (v, v) : o.getUnionWith (v);
-                    }
+                    const auto v = juce::jlimit (-1.0f, 1.0f, b.getReadPointer (c)[i]);
+                    o = o.getStart() > 1.5f ? juce::Range<float> (v, v) : o.getUnionWith (v);
                 }
             }
-            juce::MessageManager::callAsync ([weak, ticket, latest, data = std::move (out)]() mutable
-            {
-                if (weak != nullptr && *latest == ticket) { weak->peaks = std::move (data); weak->repaint(); }
-            });
+        }
+        juce::MessageManager::callAsync ([weak, ticket, latest, data = std::move (out)]() mutable
+        {
+            if (weak != nullptr && *latest == ticket) { weak->peaks = std::move (data); weak->repaint(); }
         });
-
-    if (play && playable) { player.play (true); setPlaying (true); }
-    else setPlaying (false);
+    });
 }
 
 void PlayerPanel::reload()      { if (sample.id != 0 && sample.isMidi()) show (Sample (sample), player.isPlaying()); }
@@ -186,6 +192,7 @@ void PlayerPanel::paint (Graphics& g)
     g.drawText (a.joinIntoString (dot), r.removeFromTop (19), Justification::centredLeft, true);
     g.drawText (b.joinIntoString (dot), r.removeFromTop (19), Justification::centredLeft, true);
 
+    if (loading) { g.setColour (t.soft); g.setFont (uiFont (14)); g.drawText ("Loading...", view, Justification::centred); return; }
     if (! playable)
     {
         g.setFont (uiFont (14)); g.drawText (sample.isMidi() ? "This MIDI file has no readable notes" : "No preview for this file type, but you can still drag it into your DAW", view, Justification::centred);
@@ -234,11 +241,11 @@ void PlayerPanel::paintNotes (Graphics& g, juce::Rectangle<float> r)
         for (int bar = 1; bar < sample.bars - 0.01; ++bar) g.fillRect (r.getX() + (float) (bar / sample.bars) * r.getWidth(), r.getY(), 1.0f, r.getHeight());
     }
     int lo = 127, hi = 0;
-    for (auto& n : notes) { lo = std::min (lo, n.note); hi = std::max (hi, n.note); }
+    for (auto& n : player.getNotes()) { lo = std::min (lo, n.note); hi = std::max (hi, n.note); }
     const int span = std::max (12, hi - lo + 1), base = (hi + lo + 1) / 2 - span / 2;
     const auto h = r.getHeight() / (float) span;
     const auto colour = badgeColour (sample);
-    for (auto& n : notes)
+    for (auto& n : player.getNotes())
     {
         const juce::Rectangle<float> box (r.getX() + (float) (n.start / len) * r.getWidth(), r.getBottom() - (float) (n.note - base + 1) * h,
                                           std::max (2.0f, (float) (n.length / len) * r.getWidth() - 1), std::max (2.0f, h - 1));

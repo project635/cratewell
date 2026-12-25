@@ -1,5 +1,6 @@
 #include "Database.h"
 #include "../../ThirdParty/sqlite/sqlite3.h"
+#include <iterator>
 
 namespace cw
 {
@@ -21,9 +22,10 @@ namespace
 
 bool isInside (const String& path, const String& folder)
 {
-    if (! path.startsWith (folder)) return false;
-    const auto next = path[folder.length()];
-    return next == 0 || next == '/' || next == '\\' || folder.endsWithChar ('/') || folder.endsWithChar ('\\');
+    const auto base = folder.endsWithChar ('/') || folder.endsWithChar ('\\') ? folder.dropLastCharacters (1) : folder;
+    if (! path.startsWith (base)) return false;
+    const auto next = path[base.length()];
+    return next == 0 || next == '/' || next == '\\';
 }
 
 Database::Database (const juce::File& f) : file (f) {}
@@ -45,7 +47,7 @@ juce::Result Database::open()
     if (sqlite3_open (file.getFullPathName().toRawUTF8(), &db) != SQLITE_OK)
         return juce::Result::fail ("The library file could not be opened: " + String (sqlite3_errmsg (db)));
 
-    sqlite3_busy_timeout (db, 3000);
+    sqlite3_busy_timeout (db, 20000);
     exec ("PRAGMA journal_mode=WAL"); exec ("PRAGMA synchronous=NORMAL"); exec ("PRAGMA foreign_keys=ON");
 
     int version = 0;
@@ -60,7 +62,7 @@ juce::Result Database::open()
                  "class INTEGER NOT NULL, class_user INTEGER NOT NULL, sample_rate INTEGER NOT NULL, bits INTEGER NOT NULL, channels INTEGER NOT NULL,"
                  "peak REAL NOT NULL, loudness REAL NOT NULL, notes INTEGER NOT NULL, tracks INTEGER NOT NULL, midi_channels INTEGER NOT NULL,"
                  "bars REAL NOT NULL, time_signature TEXT NOT NULL, thumb BLOB)")
-        && exec (("PRAGMA user_version=" + String (schemaVersion)).toRawUTF8());
+        && (version == schemaVersion || exec (("PRAGMA user_version=" + String (schemaVersion)).toRawUTF8()));
     return ok ? juce::Result::ok() : juce::Result::fail ("The library file is damaged: " + String (sqlite3_errmsg (db)));
 }
 
@@ -101,30 +103,72 @@ void Database::removeRoot (const String& path)
     remove (ids);
 }
 
+Sample Database::read (sqlite3_stmt* s)
+{
+    Sample v; int c = 0;
+    auto i64 = [&] { return (juce::int64) sqlite3_column_int64 (s, c++); };
+    auto i32 = [&] { return sqlite3_column_int (s, c++); };
+    auto dbl = [&] { return sqlite3_column_double (s, c++); };
+    auto share = [this] (String& t) { t = shared.try_emplace (t, t).first->second; };
+    v.id = i64();
+    setPath (v, text (s, c++));
+    share (v.folder); share (v.extension); share (v.ext);
+    v.size = i64(); v.modified = i64(); v.analysed = i32() != 0; v.failed = i32() != 0; v.favourite = i32() != 0;
+    v.length = dbl(); v.bpm = dbl(); v.bpmOrigin = (Origin) i32(); v.key = i32(); v.keyOrigin = (Origin) i32();
+    v.soundClass = (SoundClass) i32(); v.classByUser = i32() != 0;
+    v.sampleRate = i32(); v.bits = i32(); v.channels = i32(); v.peakDb = (float) dbl(); v.loudness = (float) dbl();
+    v.notes = i32(); v.tracks = i32(); v.midiChannels = i32(); v.bars = dbl(); v.timeSignature = text (s, c++);
+    if (auto* p = static_cast<const juce::uint8*> (sqlite3_column_blob (s, c))) v.thumb.assign (p, p + sqlite3_column_bytes (s, c));
+    return v;
+}
+
+void Database::loadAll (const std::function<bool (std::vector<Sample>&&)>& use)
+{
+    const juce::ScopedLock sl (lock);
+    auto* s = prepare (("SELECT id," + String (columns) + " FROM samples").toRawUTF8());
+    if (s == nullptr) return;
+    std::vector<Sample> batch;
+    bool more = true;
+    while (more && sqlite3_step (s) == SQLITE_ROW)
+    {
+        batch.push_back (read (s));
+        if (batch.size() == 4096) { more = use (std::move (batch)); batch.clear(); }
+    }
+    if (more && ! batch.empty()) use (std::move (batch));
+    sqlite3_finalize (s);
+}
+
 std::vector<Sample> Database::loadAll()
+{
+    std::vector<Sample> out;
+    loadAll ([&] (std::vector<Sample>&& b) { std::move (b.begin(), b.end(), std::back_inserter (out)); return true; });
+    return out;
+}
+
+std::vector<Sample> Database::load (const std::vector<juce::int64>& ids)
 {
     const juce::ScopedLock sl (lock);
     std::vector<Sample> out;
-    auto* s = prepare (("SELECT id," + String (columns) + " FROM samples").toRawUTF8());
+    auto* s = prepare (("SELECT id," + String (columns) + " FROM samples WHERE id=?").toRawUTF8());
     if (s == nullptr) return out;
-    while (sqlite3_step (s) == SQLITE_ROW)
+    for (auto id : ids)
     {
-        Sample v; int c = 0;
-        auto i64 = [&] { return (juce::int64) sqlite3_column_int64 (s, c++); };
-        auto i32 = [&] { return sqlite3_column_int (s, c++); };
-        auto dbl = [&] { return sqlite3_column_double (s, c++); };
-        v.id = i64();
-        setPath (v, text (s, c++));
-        v.size = i64(); v.modified = i64(); v.analysed = i32() != 0; v.failed = i32() != 0; v.favourite = i32() != 0;
-        v.length = dbl(); v.bpm = dbl(); v.bpmOrigin = (Origin) i32(); v.key = i32(); v.keyOrigin = (Origin) i32();
-        v.soundClass = (SoundClass) i32(); v.classByUser = i32() != 0;
-        v.sampleRate = i32(); v.bits = i32(); v.channels = i32(); v.peakDb = (float) dbl(); v.loudness = (float) dbl();
-        v.notes = i32(); v.tracks = i32(); v.midiChannels = i32(); v.bars = dbl(); v.timeSignature = text (s, c++);
-        if (auto* p = static_cast<const juce::uint8*> (sqlite3_column_blob (s, c))) v.thumb.assign (p, p + sqlite3_column_bytes (s, c));
-        out.push_back (std::move (v));
+        sqlite3_bind_int64 (s, 1, id);
+        if (sqlite3_step (s) == SQLITE_ROW) out.push_back (read (s));
+        sqlite3_reset (s);
     }
     sqlite3_finalize (s);
     return out;
+}
+
+void Database::loadIndex (const std::function<bool (const String&, const Known&)>& use)
+{
+    const juce::ScopedLock sl (lock);
+    auto* s = prepare ("SELECT path,id,size,modified,analysed FROM samples");
+    if (s == nullptr) return;
+    while (sqlite3_step (s) == SQLITE_ROW
+           && use (text (s, 0), { sqlite3_column_int64 (s, 1), sqlite3_column_int64 (s, 2), sqlite3_column_int64 (s, 3), sqlite3_column_int (s, 4) != 0 })) {}
+    sqlite3_finalize (s);
 }
 
 void Database::save (std::vector<Sample>& all, bool keepUserEdits)
@@ -152,11 +196,11 @@ void Database::save (std::vector<Sample>& all, bool keepUserEdits)
     exec ("BEGIN IMMEDIATE");
     for (auto& v : all)
     {
-        if (v.id != 0) { bindText (move, 1, v.path); sqlite3_bind_int64 (move, 2, v.id); sqlite3_step (move); sqlite3_reset (move); }
+        if (v.id != 0) { bindText (move, 1, v.path()); sqlite3_bind_int64 (move, 2, v.id); sqlite3_step (move); sqlite3_reset (move); }
         int i = 1;
         auto num = [&] (juce::int64 n) { sqlite3_bind_int64 (insert, i++, n); };
         auto dbl = [&] (double d) { sqlite3_bind_double (insert, i++, d); };
-        bindText (insert, i++, v.path);
+        bindText (insert, i++, v.path());
         num (v.size); num (v.modified); num (v.analysed); num (v.failed); num (v.favourite);
         dbl (v.length); dbl (v.bpm); num ((int) v.bpmOrigin); num (v.key); num ((int) v.keyOrigin);
         num ((int) v.soundClass); num (v.classByUser); num (v.sampleRate); num (v.bits); num (v.channels);

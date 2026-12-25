@@ -18,6 +18,8 @@ public:
     void toggleLoop();
     void stopPlaying();
     juce::int64 currentId() const               { return sample.id; }
+    const Sample& current() const               { return sample; }
+    void requestStop()                          { ++*request; player.requestStop(); }
     void reload();                              // after the MIDI sound changes
 
     juce::ToggleButton autoPlay { "Auto-play" };
@@ -36,14 +38,14 @@ public:
 private:
     void timerCallback() override;
     void setPlaying (bool);
+    void readPeaks (int ticket);
     void paintWave (juce::Graphics&, juce::Rectangle<float>);
     void paintNotes (juce::Graphics&, juce::Rectangle<float>);
 
     Player& player;
     Sample sample;
-    bool playable = false, wasPlaying = false, seeking = false, draggingOut = false;
+    bool playable = false, loading = false, wasPlaying = false, seeking = false, draggingOut = false;
     std::vector<juce::Range<float>> peaks;
-    std::vector<MidiNote> notes;
     juce::ThreadPool worker { juce::ThreadPoolOptions{}.withNumberOfThreads (1) };
     std::shared_ptr<std::atomic<int>> request = std::make_shared<std::atomic<int>> (0);
     juce::Rectangle<int> info, view;

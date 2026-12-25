@@ -81,22 +81,16 @@ Sidebar::~Sidebar() { tree.setRootItem (nullptr); }
 void Sidebar::choose (const String& path) { folder = path; tree.repaint(); if (onChange) onChange(); }
 void Sidebar::selectAllFolders()          { folder.clear(); tree.repaint(); }
 
-void Sidebar::update (const LibraryModel& model, const juce::StringArray& roots)
+void Sidebar::update (const LibraryView& library)
 {
-    for (auto* b : views) { b->count = model.countOf (b->which); b->repaint(); }
-
-    auto next = model.buildFolders (roots);
-    String signature;
-    std::function<void (const FolderNode&)> describe = [&] (const FolderNode& n) { signature << n.path << n.count << '|'; for (auto& c : n.children) describe (*c); };
-    describe (*next);
-    if (signature == shape) return;     // leave the tree alone unless something changed
-    shape = signature;
+    for (auto* b : views) { b->count = library.counts[(size_t) b->which]; b->repaint(); }
+    if (library.folders == folders || library.folders == nullptr) return;       // the engine makes a new tree only when it changed
 
     auto open = tree.getOpennessState (true);
     const int before = rootItem != nullptr ? rootItem->getNumSubItems() : 0;
     tree.setRootItem (nullptr);
     rootItem.reset();
-    folders = std::move (next);
+    folders = library.folders;
     rootItem = std::make_unique<FolderItem> (*this, *folders, false);
     tree.setRootItem (rootItem.get());
     rootItem->setOpen (true);

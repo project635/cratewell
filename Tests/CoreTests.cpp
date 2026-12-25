@@ -5,7 +5,8 @@
 #include "../Source/Core/Scanner.h"
 #include "../Source/Audio/MidiPreview.h"
 #include "../Source/Platform/FileDrag.h"
-#include "../Source/UI/LibraryModel.h"
+#include "../Source/Core/LibraryEngine.h"
+#include <mutex>
 #include <cstdio>
 #include <cmath>
 
@@ -202,8 +203,10 @@ void testLibrary (const File& dir)
     CHECK (db.getRoots().size() == 1);
 
     int changes = 0; std::vector<juce::int64> removed;
-    Scanner scan (db);
+    Scanner scan (dbFile);
+    int moves = 0;
     scan.onChanged = [&] (auto v) { changes += (int) v.size(); };
+    scan.onMoved = [&] (auto v) { moves += (int) v.size(); };
     scan.onRemoved = [&] (auto v) { removed = v; };
     auto runScan = [&] { changes = 0; removed.clear(); scan.start (2.0); while (scan.isRunning()) juce::Thread::sleep (5); };
 
@@ -226,7 +229,8 @@ void testLibrary (const File& dir)
     music.getChildFile ("Moved").createDirectory();
     music.getChildFile ("Kits/Kick 1.wav").moveFileTo (music.getChildFile ("Moved/Kick 1.wav"));
     runScan(); kick = find ("Kick 1");
-    CHECK (kick.id == id && kick.favourite && kick.folder.endsWith ("Moved") && removed.empty() && db.loadAll().size() == 6);
+    CHECK (moves == 1 && kick.favourite && kick.bpm == 77 && kick.analysed && kick.folder.endsWith ("Moved") && db.loadAll().size() == 6);
+    CHECK (File (kick.path()).existsAsFile());
 
     // An edit made while the scanner holds an older copy is not overwritten.
     auto stale = find ("Kick 2"); auto edited = stale;
@@ -252,16 +256,19 @@ void testQuery()
     const auto kick = make ("/lib/Trap Kit/Kick Hard.wav", 0.4, 0, key::none, SoundClass::oneShot);
     const auto loop = make ("/lib/Trap Kit/Drum Loop.mp3", 5.3, 91.8, 12, SoundClass::loop);
     const auto midi = make ("/lib/Midi/Chords.midi", 5, 120, 21, SoundClass::midi);
-    auto hits = [&] (const char* text) { Query q; q.addText (text); return String (q.matches (kick) ? "k" : "") + (q.matches (loop) ? "l" : "") + (q.matches (midi) ? "m" : ""); };
+    auto hits = [&] (const char* text) { Query q; q.addText (text); return String (Matcher (q) (kick) ? "k" : "") + (Matcher (q) (loop) ? "l" : "") + (Matcher (q) (midi) ? "m" : ""); };
     CHECK (hits ("") == "klm"); CHECK (hits ("trap") == "kl"); CHECK (hits ("KICK hard") == "k"); CHECK (hits ("trap -loop") == "k");
     CHECK (hits ("\"hard kick\"").isEmpty()); CHECK (hits ("\"kick hard\"") == "k");
     CHECK (hits ("bpm:92") == "l"); CHECK (hits ("bpm:90-125") == "lm"); CHECK (hits ("bpm:>100") == "m"); CHECK (hits ("len:<1.5") == "k"); CHECK (hits ("len:2-6") == "lm");
     CHECK (hits ("key:Cm") == "l"); CHECK (hits ("key:8A") == "m"); CHECK (hits ("key:C") == "l"); CHECK (hits ("type:mid") == "m"); CHECK (hits ("type:wav,mp3") == "kl");
     CHECK (hits ("is:oneshot") == "k"); CHECK (hits ("folder:midi") == "m"); CHECK (hits ("bpm:") == "klm"); CHECK (hits ("bpm:abc") == "klm"); CHECK (hits ("-") == "klm");
     // Blank tempo stays last in both directions; ties fall back to length.
-    CHECK (compare (kick, loop, SortBy::bpm, true, 0, 1) > 0); CHECK (compare (kick, loop, SortBy::bpm, false, 0, 1) > 0);
-    CHECK (compare (loop, midi, SortBy::bpm, true, 0, 1) < 0); CHECK (compare (loop, midi, SortBy::bpm, false, 0, 1) > 0);
-    CHECK (compare (kick, loop, SortBy::length, true, 0, 1) < 0); CHECK (compare (kick, loop, SortBy::name, false, 0, 1) > 0);
+    auto before = [] (const Sample& x, int rx, const Sample& y, int ry, SortBy by, bool up) { return makeSortKey (x, by, up, rx, 0) < makeSortKey (y, by, up, ry, 0); };
+    CHECK (before (loop, 1, kick, 0, SortBy::bpm, true)); CHECK (before (loop, 1, kick, 0, SortBy::bpm, false));
+    CHECK (before (loop, 0, midi, 1, SortBy::bpm, true)); CHECK (before (midi, 1, loop, 0, SortBy::bpm, false));
+    CHECK (before (kick, 0, loop, 1, SortBy::length, true)); CHECK (before (loop, 1, kick, 0, SortBy::name, false));
+    CHECK (naturalKey ("Kick 2") < naturalKey ("Kick 10")); CHECK (naturalKey ("kick 02") < naturalKey ("KICK 3")); CHECK (naturalKey ("Kick 007") == naturalKey ("kick 7"));
+    CHECK (hits ("KIT") == "kl"); CHECK (hits ("caf\xc3\xa9").isEmpty());
 }
 }
 
@@ -297,13 +304,13 @@ void testMidiPlayback (const File& dir)
 void testDragPreparation (const File& dir)
 {
     const auto one = analyse (writeMidi (dir.getChildFile ("One.mid"), 90, { 60, 62 }));
-    CHECK (prepareForDrag (one, { false, true }).getFullPathName() == one.path);
+    CHECK (prepareForDrag (one, { false, true }).getFullPathName() == one.path());
     const auto longExt = analyse (writeMidi (dir.getChildFile ("Long.midi"), 90, { 60, 62 }));
     const auto renamed = prepareForDrag (longExt, {});
-    CHECK (renamed.getFileName() == "Long.mid" && renamed.hasIdenticalContentTo (File (longExt.path)));
+    CHECK (renamed.getFileName() == "Long.mid" && renamed.hasIdenticalContentTo (File (longExt.path())));
 
     const auto two = analyse (writeMidi (dir.getChildFile ("Two.mid"), 90, { 60, 62 }, 1, 3));
-    CHECK (prepareForDrag (two, {}).getFullPathName() == two.path);
+    CHECK (prepareForDrag (two, {}).getFullPathName() == two.path());
     const auto merged = analyse (prepareForDrag (two, { false, true }));
     CHECK (merged.midiChannels == 1 && merged.notes == 4 && std::abs (merged.bpm - 90) < 0.01 && std::abs (merged.length - two.length) < 0.001);
     const auto withDrums = analyse (writeMidi (dir.getChildFile ("Drums.mid"), 90, { 40, 42 }, 1, 10));
@@ -311,26 +318,100 @@ void testDragPreparation (const File& dir)
     for (auto& f : { renamed, prepareForDrag (two, { false, true }), prepareForDrag (withDrums, { false, true }) }) f.getParentDirectory().deleteRecursively();
 }
 
-void testLargeLibrary()
+/** Runs a real engine and waits for the answer to each request, as the window does. */
+struct EngineRig
 {
+    explicit EngineRig (const File& f) : engine (f)
+    {
+        engine.onView = [this] (auto v) { const std::lock_guard g (m); view = v; };
+        engine.onLoaded = [this] { loaded = true; };
+        engine.start();
+    }
+    std::shared_ptr<const LibraryView> ask (const char* text, SortBy by = SortBy::name, bool up = true, std::vector<juce::int64> follow = {}, View which = View::all, const String& folder = {})
+    {
+        Query q; q.addText (text); q.folder = folder; if (which != View::all) q.view = which;
+        const auto t = juce::Time::getMillisecondCounterHiRes();
+        const int n = engine.setQuery (q, by, up, follow);
+        for (;;)
+        {
+            { const std::lock_guard g (m); if (view != nullptr && view->request == n) { took = juce::Time::getMillisecondCounterHiRes() - t; return view; } }
+            juce::Thread::sleep (1);
+        }
+    }
+    bool eventually (std::function<bool (const LibraryView&)> ok)
+    {
+        for (int i = 0; i < 4000; ++i) { { const std::lock_guard g (m); if (view != nullptr && ok (*view)) return true; } juce::Thread::sleep (2); }
+        return false;
+    }
+    std::mutex m; std::shared_ptr<const LibraryView> view; std::atomic<bool> loaded { false }; double took = 0; LibraryEngine engine;
+};
+
+void testEngine (const File& dir)
+{
+    const auto file = dir.getChildFile ("engine.db"); file.deleteFile();
+    auto make = [] (const char* path, double len, SoundClass c) { Sample s; setPath (s, path); s.length = len; s.soundClass = c; s.analysed = true; return s; };
+    std::vector<Sample> all { make ("/lib/Kits/Kick 10.wav", .3, SoundClass::oneShot), make ("/lib/Kits/Kick 2.wav", .4, SoundClass::oneShot), make ("/lib/Loops/A/Beat.WAV", 5, SoundClass::loop) };
+    { Database db (file); CHECK (db.open().wasOk()); db.addRoot ("/lib"); db.save (all); }
+
+    EngineRig rig (file);
+    auto v = rig.ask ("");
+    CHECK (v->rows.size() == 3 && v->rows[0]->name == "Beat" && v->rows[1]->name == "Kick 2" && v->rows[2]->name == "Kick 10");
+    CHECK (v->rows[0]->path() == "/lib/Loops/A/Beat.WAV");      // the extension's own case is kept
+    CHECK (v->counts[1] == 2 && v->counts[2] == 1 && v->folders->children[0]->count == 3 && v->folders->children[0]->children.size() == 2);
+    v = rig.ask ("kick", SortBy::length, false, { all[0].id, all[2].id });
+    CHECK (v->rows.size() == 2 && v->rows[0]->name == "Kick 2");
+    for (auto& f : v->followed) CHECK (f.id == all[0].id ? f.row == 1 : f.row == -1);
+    CHECK (rig.ask ("", SortBy::name, true, {}, View::all, "/lib/Loops")->rows.size() == 1);
+
+    // Edits show up, are saved, and are not undone by a scan result made from an older copy.
+    rig.engine.edit ({ all[0].id }, [] (Sample& s) { s.favourite = true; s.bpm = 99; s.bpmOrigin = Origin::user; });
+    auto stale = all[0]; stale.length = 7; rig.engine.merge ({ stale });
+    CHECK (rig.eventually ([&] (auto& x) { return x.counts[4] == 1; }));
+    v = rig.ask ("kick"); CHECK (v->rows[1]->favourite && v->rows[1]->bpm == 99 && v->rows[1]->length == 7);
+    { Database db (file); CHECK (db.open().wasOk()); CHECK (db.load ({ all[0].id })[0].bpm == 99); }
+
+    auto extra = make ("/lib/New/Kick 3.wav", .2, SoundClass::oneShot); extra.id = 77; rig.engine.merge ({ extra }); rig.engine.remove ({ all[2].id });
+    v = rig.ask (""); CHECK (v->rows.size() == 3 && v->rows[1]->name == "Kick 3" && v->total == 3);
+    rig.engine.reclassify (0.1);
+    CHECK (rig.eventually ([] (auto& x) { return x.counts[1] == 0; }));
+    std::atomic<bool> done { false };
+    rig.engine.removeRoot ("/lib", [&] { done = true; });
+    CHECK (rig.eventually ([&] (auto& x) { return done && x.total == 0; }));
+}
+
+void testLargeLibrary (const File& dir)
+{
+    // A million files in 50,000 folders: the size of a real producer's drive.
+    constexpr int files = 1000000, folderCount = 50000;
+    const auto file = dir.getChildFile ("large.db"); file.deleteFile();
     juce::Random r (1);
     static const char* const kinds[] { "Kick", "Snare", "Hat", "Bass Loop", "Pad", "Vox Chop", "808", "Clap" };
-    std::vector<Sample> all (200000);
-    for (int i = 0; i < (int) all.size(); ++i)
     {
-        auto& s = all[(size_t) i];
-        setPath (s, "/lib/Pack " + String (i % 400) + "/Folder " + String (i % 7) + "/" + kinds[r.nextInt (8)] + " " + String (r.nextInt (5000)) + ".wav");
-        s.id = i + 1; s.length = r.nextDouble() * 10; s.bpm = i % 3 ? 0 : 60 + r.nextInt (120); s.analysed = true;
+        Database db (file); CHECK (db.open().wasOk()); db.addRoot ("/lib");
+        std::vector<Sample> batch;
+        for (int i = 0; i < files; ++i)
+        {
+            const int f = i % folderCount;
+            Sample s;
+            setPath (s, "/lib/Producer " + String (f % 40) + "/Pack Collection Vol " + String (f / 25) + "/Folder " + String (f % 25) + "/" + kinds[r.nextInt (8)] + " " + String (i) + ".wav");
+            s.length = r.nextDouble() * 10; s.bpm = i % 3 ? 0 : 60 + r.nextInt (120); s.analysed = true; s.thumb.resize (96, 90);
+            batch.push_back (std::move (s));
+            if (batch.size() == 20000) { db.save (batch); batch.clear(); }
+        }
     }
-    LibraryModel m; m.reset (std::move (all));
-    auto time = [] (auto&& f) { const auto t = juce::Time::getMillisecondCounterHiRes(); f(); return juce::Time::getMillisecondCounterHiRes() - t; };
-    Query q; const auto first = time ([&] { m.refresh(); });
-    q.addText ("kick 12"); m.setQuery (q); const auto search = time ([&] { m.refresh(); });
-    m.setQuery ({}); m.setSort (SortBy::length, true); const auto sort = time ([&] { m.refresh(); });
-    const auto tree = time ([&] { CHECK (m.buildFolders ({ "/lib" })->children[0]->children.size() == 400); });
-    std::printf ("200,000 files: first sort %.0f ms, search %.0f ms, re-sort %.0f ms, folder tree %.0f ms\n", first, search, sort, tree);
-    CHECK (search < 2000 && sort < 2000);      // generous: shared build machines are slow
-    for (int i = 1; i < 1000; ++i) if (m.at (i - 1).length > m.at (i).length) { CHECK (false); break; }
+    const auto t = juce::Time::getMillisecondCounterHiRes();
+    EngineRig rig (file);
+    auto v = rig.ask ("");
+    std::printf ("1,000,000 files: opened in %.0f ms", juce::Time::getMillisecondCounterHiRes() - t);
+    CHECK (v->rows.size() == (size_t) files && v->folders->children[0]->children.size() == 40);
+    v = rig.ask ("kick 12"); std::printf (", search %.0f ms", rig.took); CHECK (rig.took < 5000 && ! v->rows.empty());
+    v = rig.ask ("", SortBy::length); std::printf (", sort %.0f ms", rig.took); CHECK (rig.took < 8000);
+    for (size_t i = 1; i < 5000; ++i) if (v->rows[i - 1]->length > v->rows[i]->length) { CHECK (false); break; }
+    v = rig.ask ("", SortBy::folder); std::printf (", by folder %.0f ms", rig.took);
+    const auto stop = juce::Time::getMillisecondCounterHiRes();
+    { rig.engine.setQuery ({}, SortBy::bpm, true, {}); rig.engine.requestStop(); }
+    std::printf (", stop request %.1f ms\n", juce::Time::getMillisecondCounterHiRes() - stop);
+    file.deleteFile();
 }
 }
 
@@ -340,7 +421,7 @@ static int survey (const File& folder)
     const auto dbFile = File::createTempFile (".db");
     Database db (dbFile); if (db.open().failed()) return 1;
     db.addRoot (folder.getFullPathName());
-    Scanner scan (db);
+    Scanner scan (dbFile);
     const auto start = juce::Time::getMillisecondCounterHiRes();
     scan.start (2.0); while (scan.isRunning()) juce::Thread::sleep (20);
     const auto took = (juce::Time::getMillisecondCounterHiRes() - start) / 1000;
@@ -358,7 +439,7 @@ int main (int argc, char** argv)
     if (argc > 1) return survey (File::getCurrentWorkingDirectory().getChildFile (String::fromUTF8 (argv[1])));
     const auto dir = File::getSpecialLocation (File::tempDirectory).getChildFile ("cratewell-tests");
     dir.deleteRecursively(); dir.createDirectory();
-    testNames(); testAnalysis (dir); testLibrary (dir); testQuery(); testMidiPlayback (dir); testDragPreparation (dir); testLargeLibrary();
+    testNames(); testAnalysis (dir); testLibrary (dir); testQuery(); testMidiPlayback (dir); testDragPreparation (dir); testEngine (dir); testLargeLibrary (dir);
     dir.deleteRecursively();
     std::printf ("%d checks, %d failed\n", checks, failures);
     return failures == 0 ? 0 : 1;

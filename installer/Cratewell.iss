@@ -1,8 +1,8 @@
 ; Cratewell Windows installer (Inno Setup 6).
-; Built by CI: iscc /DAppVersion=0.9.0 /DBuildDir=..\build installer\Cratewell.iss
+; Built by CI: iscc /DAppVersion=0.9.1 /DBuildDir=..\build installer\Cratewell.iss
 
 #ifndef AppVersion
-  #define AppVersion "0.9.0"
+  #define AppVersion "0.9.1"
 #endif
 #ifndef BuildDir
   #define BuildDir "..\build"

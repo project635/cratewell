@@ -1,4 +1,5 @@
 #include "Sample.h"
+#include <cstring>
 
 namespace cw
 {
@@ -66,10 +67,34 @@ void setPath (Sample& s, const String& full)
 {
     const auto slash = juce::jmax (full.lastIndexOfChar ('/'), full.lastIndexOfChar ('\\'));
     const auto file = full.substring (slash + 1);
-    s.path = full;
     s.folder = full.substring (0, juce::jmax (0, slash));
     s.name = file.upToLastOccurrenceOf (".", false, false);
-    s.ext = file.fromLastOccurrenceOf (".", false, false).toLowerCase();
+    s.extension = file.fromLastOccurrenceOf (".", false, false);
+    s.ext = s.extension.toLowerCase();
+    if (s.ext == s.extension) s.ext = s.extension;      // share the text
+}
+
+String Sample::path() const
+{
+    return folder + (folder.containsChar ('\\') || folder.endsWithChar (':') ? "\\" : "/") + name + "." + extension;
+}
+
+std::string naturalKey (const String& text)
+{
+    const auto lower = text.toLowerCase();
+    const auto* p = lower.toRawUTF8();
+    std::string out;
+    out.reserve (std::strlen (p) + 4);
+    while (*p != 0)
+    {
+        if (*p < '0' || *p > '9') { out += *p++; continue; }
+        // A number becomes '0', its digit count, then its digits, so longer numbers sort later.
+        while (*p == '0' && p[1] >= '0' && p[1] <= '9') ++p;
+        const auto* start = p;
+        while (*p >= '0' && *p <= '9') ++p;
+        out += '0'; out += (char) std::min<std::ptrdiff_t> (100, p - start); out.append (start, p);
+    }
+    return out;
 }
 
 bool isSupported (const String& e)

@@ -1,6 +1,7 @@
 #pragma once
-#include "LibraryModel.h"
+#include "../Core/LibraryEngine.h"
 #include "Theme.h"
+#include <limits>
 
 namespace cw
 {
@@ -10,11 +11,18 @@ class SampleTable final : public juce::Component, private juce::TableListBoxMode
 public:
     enum Column { play = 1, type, name, bpm, key, length, wave, soundClass, folder, favourite, size, modified };
 
-    explicit SampleTable (LibraryModel&);
+    SampleTable();
 
-    /** Rebuilds the list and keeps the same files selected, without previewing them again. */
-    void refresh();
-    std::vector<juce::int64> getSelectedIds() const;
+    /** Shows a new list and keeps the same files selected, without previewing them again. */
+    void show (std::shared_ptr<const LibraryView>);
+    void patch (const std::vector<SamplePtr>&);         // an edit, shown before the next full list arrives
+    int numRows() const                                   { return view != nullptr ? (int) view->rows.size() : 0; }
+    std::vector<juce::int64> getSelectedIds (int limit = std::numeric_limits<int>::max()) const;
+    int getNumSelected() const                          { return table.getNumSelectedRows(); }
+    std::vector<SamplePtr> getSelected (int limit) const;
+    SamplePtr firstSelected() const                     { const auto one = getSelected (1); return one.empty() ? nullptr : one[0]; }
+    SortBy getSort() const                              { return sortBy; }
+    bool isSortForwards() const                         { return forwards; }
     void selectRow (int row);
     void setPlaying (juce::int64 id)                    { playingId = id; table.repaint(); }
     void focusList()                                    { table.grabKeyboardFocus(); }
@@ -22,9 +30,10 @@ public:
     juce::String getLayout() const                      { return table.getHeader().toString(); }
     void setLayout (const juce::String&);
 
+    std::function<void()> onSort;
     std::function<void (const Sample&)> onSelect;       // one row chosen by the user
     std::function<void (const Sample&)> onPlay;         // play button or double click
-    std::function<void (std::vector<juce::int64>)> onDrag;
+    std::function<void()> onDrag;                       // the selected rows
     std::function<void (juce::int64)> onFavourite;
     std::function<void (juce::Point<int>)> onMenu;
 
@@ -32,7 +41,8 @@ public:
     void lookAndFeelChanged() override;
 
 private:
-    int getNumRows() override                           { return model.size(); }
+    int getNumRows() override                           { return numRows(); }
+    const Sample& at (int row) const;
     void paintRowBackground (juce::Graphics&, int, int, int, bool) override;
     void paintCell (juce::Graphics&, int, int, int, int, bool) override;
     void sortOrderChanged (int, bool) override;
@@ -43,7 +53,10 @@ private:
     juce::var getDragSourceDescription (const juce::SparseSet<int>&) override;
     juce::String getCellTooltip (int, int) override;
 
-    LibraryModel& model;
+    std::shared_ptr<const LibraryView> view;
+    std::unordered_map<juce::int64, SamplePtr> patches;
+    SortBy sortBy = SortBy::name;
+    bool forwards = true;
     juce::TableListBox table;
     juce::int64 playingId = 0;
 };

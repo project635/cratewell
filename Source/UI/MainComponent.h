@@ -7,11 +7,14 @@
 
 namespace cw
 {
-class MainComponent final : public juce::Component, public juce::FileDragAndDropTarget, private juce::Timer
+class MainComponent final : public juce::Component, public juce::FileDragAndDropTarget
 {
 public:
-    MainComponent (Database&, juce::PropertiesFile&);
+    MainComponent (const juce::File& database, juce::PropertiesFile&);
     ~MainComponent() override;
+
+    void start();                       // opens the library and the sound output, once the window is up
+    void prepareToQuit();               // saves settings and tells every background job to stop
 
     void addFolder (const juce::File&);
     void themeChanged();
@@ -26,26 +29,26 @@ public:
     void filesDropped (const juce::StringArray&, int, int) override;
 
 private:
-    void timerCallback() override;
     void updateQuery();                 // reads every filter and refreshes the list
-    void refreshAll();                  // after the library itself changed
+    void showView (std::shared_ptr<const LibraryView>);
     void rescan();
     void chooseFolder();
     void removeRoot (const juce::String&);
-    void edit (const std::vector<juce::int64>&, const std::function<void (Sample&)>&);
-    void dragOut (std::vector<juce::int64>);
+    void edit (std::vector<juce::int64>, std::function<void (Sample&)>, std::function<void()> then = {});
+    std::function<void()> onMessageThread (std::function<void()>);
+    void dragOut (std::vector<SamplePtr>);
     void showSampleMenu (juce::Point<int>);
     void showSettings();
-    void askForBpm (std::vector<juce::int64>);
+    void askForBpm (std::vector<juce::int64>, double current);
     void chooseSoundFont();
     void showAudioSettings();
     void clearFilters();
     double oneShotSeconds() const       { return settings.getDoubleValue ("oneShotSeconds", 2.0); }
 
-    Database& db;
     juce::PropertiesFile& settings;
-    LibraryModel model;
-    Scanner scanner { db };
+    juce::StringArray roots;
+    LibraryEngine engine;
+    Scanner scanner;
     Player player;
 
     juce::TextEditor search, bpmBox;
@@ -53,7 +56,7 @@ private:
     juce::TextButton clearButton { "Clear filters" }, addButton { "Add folder" };
     IconButton rescanButton { "refresh", "Look for new and changed files" }, settingsButton { "gear", "Settings" };
     Sidebar sidebar;
-    SampleTable table { model };
+    SampleTable table;
     PlayerPanel playerPanel { player };
     juce::TextButton firstFolder { "Choose your samples folder" };
     std::unique_ptr<juce::FileChooser> chooser;
@@ -61,8 +64,8 @@ private:
     Scanner::Progress progress;
     juce::String notice;
     juce::Rectangle<int> statusArea, searchIcon, listArea, titleArea;
-    bool draggingOut = false, dropHover = false, dirty = false, ready = false;
-    juce::uint32 lastRefresh = 0, refreshCost = 0;
+    bool draggingOut = false, dropHover = false, loaded = false, ready = false, quitting = false;
+    int total = 0;
     JUCE_DECLARE_WEAK_REFERENCEABLE (MainComponent)
 };
 }

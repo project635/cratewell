@@ -5,7 +5,14 @@ namespace cw
 {
 using juce::Graphics; using juce::String; using juce::Justification;
 
-MainComponent::MainComponent (Database& d, juce::PropertiesFile& p) : db (d), settings (p)
+static String withCommas (int n)
+{
+    auto s = String (n);
+    for (int i = s.length() - 3; i > 0; i -= 3) s = s.substring (0, i) + "," + s.substring (i);
+    return s;
+}
+
+MainComponent::MainComponent (const juce::File& database, juce::PropertiesFile& p) : settings (p), engine (database), scanner (database)
 {
     setWantsKeyboardFocus (true);
     for (auto* c : std::initializer_list<juce::Component*> { &sidebar, &table, &playerPanel, &search, &bpmBox, &typeBox, &keyBox, &lengthBox,
@@ -16,7 +23,7 @@ MainComponent::MainComponent (Database& d, juce::PropertiesFile& p) : db (d), se
         e->setSelectAllWhenFocused (true);
         e->onTextChange = [this] { updateQuery(); };
         e->onEscapeKey = [this, e] { if (e->isEmpty()) table.focusList(); else e->clear(), updateQuery(); };
-        e->onReturnKey = [this] { if (model.size() > 0) { table.selectRow (0); table.focusList(); } };
+        e->onReturnKey = [this] { if (table.numRows() > 0) { table.selectRow (0); table.focusList(); } };
     }
     search.setTooltip ("Words match names and folders.\nAlso: bpm:90-100  len:<1.5  key:Am  type:mid  -exclude  \"exact words\"");
     bpmBox.setTooltip ("A tempo or range, such as 92, 90-100 or >120");
@@ -47,31 +54,27 @@ MainComponent::MainComponent (Database& d, juce::PropertiesFile& p) : db (d), se
     sidebar.onAddFolder = [this] { chooseFolder(); };
     sidebar.onRemoveRoot = [this] (String r) { removeRoot (r); };
 
+    table.onSort = [this] { updateQuery(); };
     table.onSelect = [this] (const Sample& s) { playerPanel.show (s, playerPanel.autoPlay.getToggleState()); };
     table.onPlay = [this] (const Sample& s) { if (playerPanel.currentId() == s.id) playerPanel.togglePlay(); else playerPanel.show (s, true); };
-    table.onDrag = [this] (auto ids) { dragOut (std::move (ids)); };
+    table.onDrag = [this]
+    {
+        constexpr int limit = 500;
+        if (table.getNumSelected() > limit) { notice = "Please drag " + String (limit) + " files or fewer at a time."; repaint (statusArea); return; }
+        dragOut (table.getSelected (limit));
+    };
     table.onFavourite = [this] (juce::int64 i) { edit ({ i }, [] (Sample& s) { s.favourite = ! s.favourite; }); };
     table.onMenu = [this] (juce::Point<int> at) { showSampleMenu (at); };
     playerPanel.onPlayState = [this] (juce::int64 i) { table.setPlaying (i); };
-    playerPanel.onDrag = [this] { dragOut ({ playerPanel.currentId() }); };
+    playerPanel.onDrag = [this] { dragOut ({ std::make_shared<const Sample> (playerPanel.current()) }); };
     playerPanel.onScaleBpm = [this] (double f) { edit ({ playerPanel.currentId() }, [f] (Sample& s) { if (s.bpm > 0) { s.bpm *= f; s.bpmOrigin = Origin::user; } }); };
 
-    // Scanner callbacks arrive on its own thread. The weak reference covers closing mid-scan.
+    // The engine and scanner run on their own threads and call from there. News for the list goes
+    // straight from one to the other; only what must be drawn comes to this thread.
     juce::WeakReference<MainComponent> weak (this);
-    scanner.onChanged = [weak] (std::vector<Sample> v) { juce::MessageManager::callAsync ([weak, v = std::move (v)]() mutable
-    {
-        if (weak == nullptr) return;
-        const auto current = weak->playerPanel.currentId();
-        const bool affects = std::any_of (v.begin(), v.end(), [&] (auto& s) { return s.id == current; });
-        weak->model.merge (std::move (v)); weak->dirty = true;
-        if (affects) if (auto* s = weak->model.find (current)) weak->playerPanel.updateDetails (*s);
-    }); };
-    scanner.onRemoved = [weak] (std::vector<juce::int64> v) { juce::MessageManager::callAsync ([weak, v = std::move (v)]
-    {
-        if (weak == nullptr) return;
-        weak->model.remove (v); weak->dirty = true;
-        if (std::find (v.begin(), v.end(), weak->playerPanel.currentId()) != v.end()) weak->playerPanel.clear();
-    }); };
+    scanner.onChanged = [this] (std::vector<Sample> v) { engine.merge (std::move (v)); };
+    scanner.onMoved   = [this] (std::vector<Sample> v) { engine.replace (std::move (v)); };
+    scanner.onRemoved = [this] (std::vector<juce::int64> v) { engine.remove (std::move (v)); };
     scanner.onProgress = [weak] (Scanner::Progress pr) { juce::MessageManager::callAsync ([weak, pr]
     {
         if (weak == nullptr) return;
@@ -79,30 +82,57 @@ MainComponent::MainComponent (Database& d, juce::PropertiesFile& p) : db (d), se
         if (! pr.running) weak->notice = pr.note;
         weak->repaint (weak->statusArea);
     }); };
+    engine.onView = [weak] (std::shared_ptr<const LibraryView> v) { juce::MessageManager::callAsync ([weak, v = std::move (v)]() mutable { if (weak != nullptr) weak->showView (std::move (v)); }); };
+    engine.onEdited = [weak] (std::vector<SamplePtr> v) { juce::MessageManager::callAsync ([weak, v = std::move (v)]
+    {
+        if (weak == nullptr) return;
+        weak->table.patch (v);
+        for (auto& e : v) if (e->id == weak->playerPanel.currentId()) weak->playerPanel.updateDetails (*e);
+    }); };
+    engine.onLoaded = onMessageThread ([this] { if (! roots.isEmpty()) rescan(); });
+    player.onDiskUse = [this] (bool busy) { if (busy) scanner.hold(); else scanner.release(); };
 
     playerPanel.autoPlay.setToggleState (settings.getBoolValue ("autoPlay", true), juce::dontSendNotification);
     playerPanel.volume.setValue (settings.getDoubleValue ("volume", 0.8));
     table.setLayout (settings.getValue ("columns"));
     if (const auto sf = settings.getValue ("soundFont"); sf.isNotEmpty() && ! player.setSoundFont (juce::File (sf)))
         notice = "The SoundFont could not be opened, so MIDI uses the built-in sounds.";
-    const auto device = settings.getXmlValue ("audioDevice");
-    if (const auto error = player.openDevice (device.get()); error.isNotEmpty()) notice = "No sound output: " + error;
-
-    model.reset (db.loadAll());
     ready = true;
-    updateQuery();
-    refreshAll();
-    startTimer (200);
-    if (! db.getRoots().isEmpty()) rescan();
 }
 
-MainComponent::~MainComponent()
+void MainComponent::start()
 {
-    scanner.stop();
+    {
+        Database db (settings.getFile().getSiblingFile ("Library.db"));
+        if (db.open().wasOk()) roots = db.getRoots();
+    }
+    firstFolder.setVisible (roots.isEmpty()); table.setVisible (! roots.isEmpty());
+    updateQuery();
+    engine.start();
+    const auto device = settings.getXmlValue ("audioDevice");
+    if (const auto error = player.openDevice (device.get()); error.isNotEmpty()) notice = "No sound output: " + error;
+}
+
+void MainComponent::prepareToQuit()
+{
+    if (quitting) return;
+    quitting = true;
     settings.setValue ("autoPlay", playerPanel.autoPlay.getToggleState());
     settings.setValue ("volume", playerPanel.volume.getValue());
     settings.setValue ("columns", table.getLayout());
     if (const auto xml = player.getDevices().createStateXml()) settings.setValue ("audioDevice", xml.get());
+    scanner.requestStop(); engine.requestStop(); playerPanel.requestStop();
+}
+
+MainComponent::~MainComponent()
+{
+    prepareToQuit();
+    scanner.stop();
+}
+
+std::function<void()> MainComponent::onMessageThread (std::function<void()> f)
+{
+    return [weak = juce::WeakReference<MainComponent> (this), f = std::move (f)] { juce::MessageManager::callAsync ([weak, f] { if (weak != nullptr) f(); }); };
 }
 
 void MainComponent::themeChanged() { sendLookAndFeelChange(); search.applyColourToAllText (theme().text); bpmBox.applyColourToAllText (theme().text); for (auto* e : { &search, &bpmBox }) e->setTextToShowWhenEmpty (e == &search ? "Search names and folders" : "Any BPM", theme().soft); repaint(); }
@@ -119,8 +149,9 @@ void MainComponent::updateQuery()
     if (lengthBox.getSelectedId() > 1) q.length = parseRange (lengths[lengthBox.getSelectedId() - 2]);
     if (bpmBox.getText().trim().isNotEmpty()) q.addText ("bpm:" + bpmBox.getText().removeCharacters (" "));
     q.addText (search.getText());
-    model.setQuery (std::move (q));
-    table.refresh();
+    auto follow = table.getSelectedIds (200);
+    follow.push_back (playerPanel.currentId());
+    engine.setQuery (std::move (q), table.getSort(), table.isSortForwards(), std::move (follow));
     clearButton.setEnabled (! search.isEmpty() || ! bpmBox.isEmpty() || typeBox.getSelectedId() > 1 || keyBox.getSelectedId() > 1
                             || lengthBox.getSelectedId() > 1 || sidebar.getFolder().isNotEmpty());
     repaint();
@@ -135,24 +166,17 @@ void MainComponent::clearFilters()
     updateQuery();
 }
 
-void MainComponent::refreshAll()
+void MainComponent::showView (std::shared_ptr<const LibraryView> view)
 {
-    const auto start = juce::Time::getMillisecondCounter();
-    const auto roots = db.getRoots();
-    sidebar.update (model, roots);
-    table.refresh();
-    const bool empty = roots.isEmpty();
-    firstFolder.setVisible (empty); table.setVisible (! empty);
-    dirty = false;
-    lastRefresh = juce::Time::getMillisecondCounter();
-    refreshCost = lastRefresh - start;
+    loaded = true; total = view->total;
+    sidebar.update (*view);
+    for (auto& f : view->followed) if (f.id == playerPanel.currentId()) playerPanel.updateDetails (*f.sample);
+    if (playerPanel.currentId() != 0 && ! view->followed.empty()
+        && std::none_of (view->followed.begin(), view->followed.end(), [&] (auto& f) { return f.id == playerPanel.currentId(); })
+        && ! juce::File (playerPanel.current().path()).existsAsFile()) playerPanel.clear();
+    table.show (std::move (view));
+    firstFolder.setVisible (roots.isEmpty()); table.setVisible (! roots.isEmpty());
     repaint();
-}
-
-void MainComponent::timerCallback()
-{
-    // While scanning, redraw often enough to feel live without letting it dominate a huge library.
-    if (dirty && juce::Time::getMillisecondCounter() - lastRefresh > juce::jmax (400u, refreshCost * 6)) refreshAll();
 }
 
 void MainComponent::rescan() { notice.clear(); progress = { 0, 0, true, "Looking for files..." }; scanner.start (oneShotSeconds()); repaint (statusArea); }
@@ -161,13 +185,14 @@ void MainComponent::addFolder (const juce::File& f)
 {
     if (! f.isDirectory()) return;
     const auto path = f.getFullPathName();
-    for (auto& r : db.getRoots())
+    for (auto& r : roots)
         if (isInside (path, r)) { notice = "\"" + f.getFileName() + "\" is already in your library."; repaint (statusArea); return; }
-    scanner.stop();
-    // A parent folder replaces any of its subfolders that were added before; their files stay known.
-    for (auto& r : db.getRoots()) if (isInside (r, path)) db.forgetRoot (r);
-    db.addRoot (path);
-    refreshAll(); rescan();
+    scanner.requestStop();
+    for (int i = roots.size(); --i >= 0;) if (isInside (roots[i], path)) roots.remove (i);
+    roots.add (path);
+    firstFolder.setVisible (false); table.setVisible (true);
+    engine.addRoot (path, onMessageThread ([this] { rescan(); }));
+    repaint();
 }
 
 void MainComponent::chooseFolder()
@@ -185,8 +210,9 @@ void MainComponent::removeRoot (const String& root)
         [this, root] (int r)
         {
             if (r != 1) return;
-            scanner.stop(); playerPanel.clear(); db.removeRoot (root);
-            model.reset (db.loadAll()); sidebar.selectAllFolders(); updateQuery(); refreshAll(); rescan();
+            scanner.requestStop(); playerPanel.clear(); roots.removeString (root);
+            sidebar.selectAllFolders(); updateQuery();
+            engine.removeRoot (root, onMessageThread ([this] { if (! roots.isEmpty()) rescan(); else progress = {}; repaint(); }));
         });
 }
 
@@ -200,27 +226,21 @@ void MainComponent::filesDropped (const juce::StringArray& files, int, int)
 }
 
 //==============================================================================
-void MainComponent::edit (const std::vector<juce::int64>& ids, const std::function<void (Sample&)>& change)
+void MainComponent::edit (std::vector<juce::int64> ids, std::function<void (Sample&)> change, std::function<void()> then)
 {
-    std::vector<Sample> changed;
-    for (auto i : ids) if (auto* s = model.find (i)) { auto c = *s; change (c); changed.push_back (std::move (c)); }
-    if (changed.empty()) return;
-    db.save (changed);
-    for (auto& s : changed) { model.replace (s); if (s.id == playerPanel.currentId()) playerPanel.updateDetails (s); }
-    refreshAll();
+    if (! ids.empty()) engine.edit (std::move (ids), std::move (change), std::move (then));
 }
 
-void MainComponent::dragOut (std::vector<juce::int64> ids)
+void MainComponent::dragOut (std::vector<SamplePtr> files)
 {
     if (draggingOut) return;
     const DragOptions options { settings.getBoolValue ("explorerDrag"), settings.getBoolValue ("mergeMidi") };
     juce::StringArray paths; int missing = 0;
-    for (auto i : ids)
-        if (auto* s = model.find (i))
-        {
-            const auto f = prepareForDrag (*s, options);
-            if (f.existsAsFile()) paths.add (f.getFullPathName()); else ++missing;
-        }
+    for (auto& s : files)
+    {
+        const auto f = prepareForDrag (*s, options);
+        if (f.existsAsFile()) paths.add (f.getFullPathName()); else ++missing;
+    }
     if (missing > 0) { notice = String (missing) + (missing == 1 ? " file is" : " files are") + " no longer on disk. Rescan to update the list."; repaint (statusArea); }
     if (paths.isEmpty()) return;
 
@@ -230,11 +250,10 @@ void MainComponent::dragOut (std::vector<juce::int64> ids)
     if (! startFileDrag (paths, *this, options, [weak] { if (weak != nullptr) weak->draggingOut = false; })) draggingOut = false;
 }
 
-void MainComponent::askForBpm (std::vector<juce::int64> ids)
+void MainComponent::askForBpm (std::vector<juce::int64> ids, double current)
 {
     auto* w = new juce::AlertWindow ("Set BPM", ids.size() > 1 ? "Applies to " + String (ids.size()) + " files." : String(), juce::MessageBoxIconType::NoIcon, this);
-    auto* first = model.find (ids[0]);
-    w->addTextEditor ("bpm", first != nullptr && first->bpm > 0 ? formatBpm (first->bpm) : String());
+    w->addTextEditor ("bpm", current > 0 ? formatBpm (current) : String());
     w->getTextEditor ("bpm")->setInputRestrictions (6, "0123456789.");
     w->addButton ("Save", 1, juce::KeyPress (juce::KeyPress::returnKey)); w->addButton ("Cancel", 0, juce::KeyPress (juce::KeyPress::escapeKey));
     juce::WeakReference<MainComponent> weak (this);
@@ -248,16 +267,15 @@ void MainComponent::askForBpm (std::vector<juce::int64> ids)
 void MainComponent::showSampleMenu (juce::Point<int> at)
 {
     const auto ids = table.getSelectedIds();
-    if (ids.empty()) return;
-    const auto* first = model.find (ids[0]);
-    if (first == nullptr) return;
+    const auto first = table.firstSelected();
+    if (ids.empty() || first == nullptr) return;
     const bool one = ids.size() == 1, fav = first->favourite;
 
     juce::PopupMenu m, keys, kinds;
     if (! one) m.addSectionHeader (String (ids.size()) + " files");
     m.addItem (fav ? "Remove from favorites" : "Add to favorites", [=, this] { edit (ids, [fav] (Sample& s) { s.favourite = ! fav; }); });
     m.addSeparator();
-    m.addItem ("Set BPM...", [=, this] { askForBpm (ids); });
+    m.addItem ("Set BPM...", [=, this, bpm = first->bpm] { askForBpm (ids, bpm); });
     m.addItem (String::fromUTF8 ("BPM \xc3\x97""2"), first->bpm > 0, false, [=, this] { edit (ids, [] (Sample& s) { if (s.bpm > 0) { s.bpm *= 2; s.bpmOrigin = Origin::user; } }); });
     m.addItem (String::fromUTF8 ("BPM \xc3\xb7""2"), first->bpm > 0, false, [=, this] { edit (ids, [] (Sample& s) { if (s.bpm > 0) { s.bpm /= 2; s.bpmOrigin = Origin::user; } }); });
     keys.addItem ("No key", [=, this] { edit (ids, [] (Sample& s) { s.key = key::none; s.keyOrigin = Origin::user; }); });
@@ -275,12 +293,17 @@ void MainComponent::showSampleMenu (juce::Point<int> at)
     }
     m.addItem ("Undo my edits and detect again", [=, this]
     {
-        edit (ids, [] (Sample& s) { s.analysed = false; s.classByUser = false; s.bpmOrigin = s.keyOrigin = Origin::none; });
-        rescan();
+        edit (ids, [] (Sample& s) { s.analysed = false; s.classByUser = false; s.bpmOrigin = s.keyOrigin = Origin::none; },
+              onMessageThread ([this] { rescan(); }));
     });
     m.addSeparator();
-    m.addItem ("Show in Explorer", one, false, [p = first->path] { juce::File (p).revealToUser(); });
-    m.addItem ("Copy file path", [=, this] { juce::StringArray all; for (auto i : ids) if (auto* s = model.find (i)) all.add (s->path); juce::SystemClipboard::copyTextToClipboard (all.joinIntoString ("\n")); });
+    m.addItem ("Show in Explorer", one, false, [p = first->path()] { juce::File (p).revealToUser(); });
+    m.addItem (one ? "Copy file path" : "Copy file paths", ids.size() <= 5000, false, [this]
+    {
+        juce::StringArray all;
+        for (auto& f : table.getSelected (5000)) all.add (f->path());
+        juce::SystemClipboard::copyTextToClipboard (all.joinIntoString ("\n"));
+    });
     m.showMenuAsync (juce::PopupMenu::Options().withTargetScreenArea ({ at.x, at.y, 1, 1 }));
 }
 
@@ -293,8 +316,7 @@ void MainComponent::showSettings()
         cut.addItem ("Under " + String (s, 1).replace (".0", "") + " s", true, std::abs (now - s) < 0.01, [this, s]
         {
             settings.setValue ("oneShotSeconds", s); scanner.setOneShotSeconds (s);
-            std::vector<Sample> changed; model.reclassify (s, changed); db.save (changed);
-            refreshAll();
+            engine.reclassify (s);
         });
     m.addSubMenu ("Short files count as one-shots", cut);
 
@@ -394,9 +416,9 @@ void MainComponent::paint (Graphics& g)
     g.setColour (t.text); g.setFont (uiFont (21, true)); g.drawText ("Cratewell", title, Justification::centredLeft);
 
     String status;
-    if (progress.running) status = progress.total > 0 ? progress.note + " " + String (progress.done) + " of " + String (progress.total) : progress.note;
+    if (progress.running) status = progress.total > 0 ? progress.note + " " + withCommas (progress.done) + " of " + withCommas (progress.total) : progress.note;
     else if (notice.isNotEmpty()) status = notice;
-    else if (model.total() > 0) status = model.size() == model.total() ? String (model.total()) + " files" : String (model.size()) + " of " + String (model.total()) + " files";
+    else if (total > 0) status = table.numRows() == total ? withCommas (total) + " files" : withCommas (table.numRows()) + " of " + withCommas (total) + " files";
     auto area = statusArea;
     if (progress.running && progress.total > 0)
     {
@@ -421,10 +443,10 @@ void MainComponent::paintOverChildren (Graphics& g)
 {
     const auto& t = theme();
     g.setColour (t.soft); g.fillPath (icon ("search"), juce::AffineTransform::scale (15).translated ((float) searchIcon.getX() + 11, (float) searchIcon.getCentreY() - 7.5f));
-    if (table.isVisible() && model.size() == 0 && (model.total() > 0 || ! progress.running))
+    if (table.isVisible() && table.numRows() == 0 && (! loaded || total > 0 || ! progress.running))
     {
         g.setFont (uiFont (15)); g.setColour (t.soft);
-        g.drawText (model.total() == 0 ? "No audio or MIDI files were found in your folders" : "Nothing matches these filters", listArea, Justification::centred);
+        g.drawText (! loaded ? "Opening your library..." : total == 0 ? "No audio or MIDI files were found in your folders" : "Nothing matches these filters", listArea, Justification::centred);
     }
     if (dropHover)
     {

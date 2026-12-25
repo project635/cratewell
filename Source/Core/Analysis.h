@@ -1,12 +1,14 @@
 #pragma once
 #include "Sample.h"
 #include <juce_audio_formats/juce_audio_formats.h>
+#include <functional>
 
 namespace cw
 {
 /** Fills in everything that has to be read from the file itself. Existing user edits are kept.
-    Safe to call from several threads at once as long as each has its own format manager. */
-void analyseFile (Sample&, juce::AudioFormatManager&, double oneShotSeconds);
+    Safe to call from several threads at once as long as each has its own format manager.
+    When "stop" becomes true it gives up quickly and leaves the sample marked as not analysed. */
+void analyseFile (Sample&, juce::AudioFormatManager&, double oneShotSeconds, const std::function<bool()>& stop = {});
 
 /** Registers every decoder Cratewell uses. */
 void registerFormats (juce::AudioFormatManager&);

@@ -4,7 +4,7 @@ namespace cw
 {
 using juce::Graphics; using juce::String; using juce::Justification;
 
-SampleTable::SampleTable (LibraryModel& m) : model (m), table ("Samples", this)
+SampleTable::SampleTable() : table ("Samples", this)
 {
     using H = juce::TableHeaderComponent;
     auto& h = table.getHeader();
@@ -25,6 +25,7 @@ SampleTable::SampleTable (LibraryModel& m) : model (m), table ("Samples", this)
     h.setStretchToFitActive (true);
     table.setHeaderHeight (30); table.setRowHeight (30);
     table.setMultipleSelectionEnabled (true);
+    table.getViewport()->setScrollBarsShown (true, false);      // columns already stretch to fit
     addAndMakeVisible (table);
 }
 
@@ -33,29 +34,74 @@ void SampleTable::lookAndFeelChanged()  { table.setColour (juce::ListBox::backgr
 void SampleTable::setLayout (const String& s) { if (s.isNotEmpty()) table.getHeader().restoreFromString (s); }
 void SampleTable::setSort (Column c, bool f)  { table.getHeader().setSortColumnId (c, f); }
 
-std::vector<juce::int64> SampleTable::getSelectedIds() const
+const Sample& SampleTable::at (int row) const
+{
+    const auto& s = *view->rows[(size_t) row];
+    if (patches.empty()) return s;
+    const auto it = patches.find (s.id);
+    return it != patches.end() ? *it->second : s;
+}
+
+std::vector<juce::int64> SampleTable::getSelectedIds (int limit) const
 {
     std::vector<juce::int64> ids;
-    for (int i = 0; i < table.getNumSelectedRows(); ++i)
-        if (const auto r = table.getSelectedRow (i); r >= 0 && r < model.size()) ids.push_back (model.at (r).id);
+    const auto& selected = table.getSelectedRows();
+    for (int r = 0; r < selected.getNumRanges(); ++r)
+        for (int i = selected.getRange (r).getStart(); i < selected.getRange (r).getEnd() && (int) ids.size() < limit; ++i)
+            if (i < numRows()) ids.push_back (view->rows[(size_t) i]->id);
     return ids;
 }
 
-void SampleTable::refresh()
+std::vector<SamplePtr> SampleTable::getSelected (int limit) const
 {
-    const auto ids = getSelectedIds();
-    model.refresh();
+    std::vector<SamplePtr> out;
+    const auto& selected = table.getSelectedRows();
+    for (int r = 0; r < selected.getNumRanges(); ++r)
+        for (int i = selected.getRange (r).getStart(); i < selected.getRange (r).getEnd() && (int) out.size() < limit; ++i)
+            if (i < numRows())
+            {
+                const auto& s = view->rows[(size_t) i];
+                const auto it = patches.find (s->id);
+                out.push_back (it != patches.end() ? it->second : s);
+            }
+    return out;
+}
+
+void SampleTable::show (std::shared_ptr<const LibraryView> next)
+{
+    // The engine already looked up the files that were selected when it was asked. Anything
+    // selected since then is found by its neighbours having moved little, or else let go.
     juce::SparseSet<int> rows;
-    if (ids.size() <= 200)      // restoring a huge selection is not worth a pause
-        for (auto id : ids) if (const auto r = model.rowOf (id); r >= 0) rows.addRange ({ r, r + 1 });
+    if (const auto ids = getSelectedIds (200); ids.size() < 200)
+        for (auto id : ids)
+        {
+            int row = -1; bool known = false;
+            for (auto& f : next->followed) if (f.id == id) { row = f.row; known = true; }
+            if (! known)
+            {
+                const auto near = table.getSelectedRow (0);
+                for (int i = juce::jmax (0, near - 20000), end = juce::jmin ((int) next->rows.size(), near + 20000); i < end && row < 0; ++i)
+                    if (next->rows[(size_t) i]->id == id) row = i;
+            }
+            if (row >= 0) rows.addRange ({ row, row + 1 });
+        }
+    view = std::move (next);
+    patches.clear();
     table.updateContent();
     table.setSelectedRows (rows, juce::dontSendNotification);
     table.repaint();
 }
 
+void SampleTable::patch (const std::vector<SamplePtr>& edited)
+{
+    if (edited.size() > 5000) return;       // the full list follows in a moment anyway
+    for (auto& s : edited) patches[s->id] = s;
+    table.repaint();
+}
+
 void SampleTable::selectRow (int r) { table.selectRow (r); }
 
-void SampleTable::sortOrderChanged (int column, bool forwards)
+void SampleTable::sortOrderChanged (int column, bool up)
 {
     auto by = SortBy::name;
     switch (column)
@@ -66,8 +112,8 @@ void SampleTable::sortOrderChanged (int column, bool forwards)
         case favourite: by = SortBy::favourite; break;  case size: by = SortBy::size; break;
         case modified: by = SortBy::modified; break;    default: break;
     }
-    model.setSort (by, forwards);
-    refresh();
+    sortBy = by; forwards = up;
+    if (onSort) onSort();
 }
 
 void SampleTable::paintRowBackground (Graphics& g, int row, int w, int h, bool selected)
@@ -105,9 +151,9 @@ static void paintThumb (Graphics& g, const Sample& s, juce::Rectangle<float> r)
 
 void SampleTable::paintCell (Graphics& g, int row, int column, int w, int h, bool selected)
 {
-    if (row >= model.size()) return;
+    if (row >= numRows()) return;
     const auto& t = theme();
-    const auto& s = model.at (row);
+    const auto& s = at (row);
     const auto box = juce::Rectangle<int> (w, h).reduced (8, 0);
     const bool playing = s.id == playingId;
 
@@ -147,39 +193,37 @@ void SampleTable::paintCell (Graphics& g, int row, int column, int w, int h, boo
 
 String SampleTable::getCellTooltip (int row, int column)
 {
-    if (row < 0 || row >= model.size()) return {};
-    const auto& s = model.at (row);
+    if (row < 0 || row >= numRows()) return {};
+    const auto& s = at (row);
     if (column == play && s.failed) return s.isMidi() ? "This MIDI file has no readable notes" : "This file can't be previewed, but you can still drag it";
     if (column == bpm && s.bpm > 0) return formatBpm (s.bpm) + " BPM, " + originName (s.bpmOrigin);
     if (column == key && s.key >= 0) return key::name (s.key) + ", " + originName (s.keyOrigin);
-    if (column == name || column == folder) return s.path;
+    if (column == name || column == folder) return s.path();
     return {};
 }
 
 void SampleTable::cellClicked (int row, int column, const juce::MouseEvent& e)
 {
-    if (row >= model.size()) return;
+    if (row >= numRows()) return;
     if (e.mods.isPopupMenu()) { if (onMenu) onMenu (e.getScreenPosition()); return; }
-    if (column == favourite && onFavourite) onFavourite (model.at (row).id);
-    else if (column == play && onPlay) onPlay (model.at (row));
+    if (column == favourite && onFavourite) onFavourite (at (row).id);
+    else if (column == play && onPlay) onPlay (at (row));
 }
 void SampleTable::cellDoubleClicked (int row, int column, const juce::MouseEvent&)
 {
-    if (row < model.size() && column != favourite && column != play && onPlay) onPlay (model.at (row));
+    if (row < numRows() && column != favourite && column != play && onPlay) onPlay (at (row));
 }
-void SampleTable::returnKeyPressed (int row)     { if (row >= 0 && row < model.size() && onPlay) onPlay (model.at (row)); }
+void SampleTable::returnKeyPressed (int row)     { if (row >= 0 && row < numRows() && onPlay) onPlay (at (row)); }
 void SampleTable::selectedRowsChanged (int last)
 {
-    if (last >= 0 && last < model.size() && table.getNumSelectedRows() == 1 && onSelect) onSelect (model.at (table.getSelectedRow (0)));
+    if (last >= 0 && last < numRows() && table.getNumSelectedRows() == 1 && onSelect) onSelect (at (table.getSelectedRow (0)));
 }
 
 juce::var SampleTable::getDragSourceDescription (const juce::SparseSet<int>& rows)
 {
     // The table asks this once per drag. The system drag is started here instead of JUCE's
     // internal one, so files leave the window from the first pixel.
-    std::vector<juce::int64> ids;
-    for (int i = 0; i < rows.size(); ++i) if (rows[i] < model.size()) ids.push_back (model.at (rows[i]).id);
-    if (! ids.empty() && onDrag) onDrag (std::move (ids));
+    if (! rows.isEmpty() && onDrag) onDrag();
     return {};
 }
 }

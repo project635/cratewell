@@ -1,5 +1,5 @@
 #pragma once
-#include "LibraryModel.h"
+#include "../Core/LibraryEngine.h"
 #include "Theme.h"
 
 namespace cw
@@ -10,7 +10,7 @@ class Sidebar final : public juce::Component
 public:
     Sidebar();
     ~Sidebar() override;
-    void update (const LibraryModel&, const juce::StringArray& roots);
+    void update (const LibraryView&);
     void selectAllFolders();
     View getView() const                { return view; }
     juce::String getFolder() const      { return folder; }
@@ -29,9 +29,9 @@ private:
     juce::OwnedArray<ViewButton> views;
     juce::TreeView tree;
     std::unique_ptr<juce::TreeViewItem> rootItem;
-    std::unique_ptr<FolderNode> folders;
+    std::shared_ptr<const FolderNode> folders;
     IconButton add { "plus", "Add a folder of samples" };
     View view = View::all;
-    juce::String folder, shape;
+    juce::String folder;
 };
 }

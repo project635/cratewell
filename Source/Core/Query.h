@@ -1,5 +1,8 @@
 #pragma once
 #include "Sample.h"
+#include <string>
+#include <tuple>
+#include <unordered_map>
 
 namespace cw
 {
@@ -24,12 +27,41 @@ struct Query
     int key = key::none;
 
     void addText (const juce::String&);
-    bool matches (const Sample&) const;
+    bool sameFilters (const Query&) const;
 };
 
 Range parseRange (const juce::String&);     // "90-100", "<1.5", ">=2", "120"
 
-/** Row order with sensible ties: tempo then length, length then name, and so on.
-    Rows with no value always go last, whichever way the column is sorted. */
-int compare (const Sample&, const Sample&, SortBy, bool forwards, int nameRankA, int nameRankB);
+/** A query prepared for checking very many files. Everything about a folder is worked out once
+    and remembered, so each file costs little more than a look at its name.
+    The samples it has seen must outlive it, since it remembers folders by the address of their text. */
+class Matcher
+{
+public:
+    explicit Matcher (const Query&);
+    bool operator() (const Sample&);
+private:
+    struct Folder { bool allowed = false; juce::uint32 words = 0; };
+    struct Word { juce::String text; std::string lower; bool ascii; };
+    static bool contains (const juce::String&, const Word&);
+    const Folder& folderOf (const Sample&);
+
+    Query q;
+    std::vector<Word> words, excluded;
+    std::unordered_map<const void*, Folder> folders;
+    const void* lastText = nullptr;
+    const Folder* last = nullptr;
+};
+
+/** A row's place in the list as plain numbers, so sorting never touches the samples themselves.
+    Ties are sensible: tempo then length, length then name. Rows with no value always go last,
+    whichever way the column is sorted. */
+struct SortKey
+{
+    double first = 0, second = 0;
+    int nameRank = 0;
+    juce::uint32 row = 0;
+    bool operator< (const SortKey& o) const { return std::tie (first, second, nameRank) < std::tie (o.first, o.second, o.nameRank); }
+};
+SortKey makeSortKey (const Sample&, SortBy, bool forwards, int nameRank, int folderRank);
 }

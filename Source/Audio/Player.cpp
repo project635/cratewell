@@ -15,6 +15,7 @@ Player::~Player()
     devices.removeAudioCallback (&output);
     output.setSource (nullptr);
     clear();
+    loader.removeAllJobs (true, -1);
 }
 
 juce::String Player::openDevice (const juce::XmlElement* saved)
@@ -26,51 +27,76 @@ juce::String Player::openDevice (const juce::XmlElement* saved)
 
 void Player::clear()
 {
+    ++request;
     transport.stop();
     transport.setSource (nullptr);
-    source.reset();
+    source.reset(); notes.clear();
     length = 0;
 }
 
-bool Player::load (const Sample& s)
+Player::Clip Player::open (const Sample& s, int ticket, std::shared_ptr<SoundFont> font)
 {
-    clear();
-    const juce::File file (s.path);
+    Clip c;
+    const juce::File file (s.path());
     if (s.isMidi())
     {
-        auto notes = readMidiNotes (file);
-        if (notes.empty()) return false;
-        auto midi = std::make_unique<MidiPreview> (std::move (notes), soundFont);
-        length = (double) midi->getTotalLength() / MidiPreview::rate;
-        midi->setLooping (looping);
-        source = std::move (midi);
-        transport.setSource (source.get(), 0, nullptr, MidiPreview::rate, 2);
-        return true;
+        c.notes = readMidiNotes (file);
+        if (c.notes.empty()) return c;
+        auto midi = std::make_unique<MidiPreview> (c.notes, std::move (font));
+        c.rate = MidiPreview::rate;
+        c.length = (double) midi->getTotalLength() / c.rate;
+        c.source = std::move (midi);
+        return c;
     }
 
     std::unique_ptr<juce::AudioFormatReader> reader (formats.createReaderFor (file));
-    if (reader == nullptr || reader->lengthInSamples <= 0 || reader->sampleRate <= 0) return false;
-    const auto rate = reader->sampleRate;
+    if (reader == nullptr || reader->lengthInSamples <= 0 || reader->sampleRate <= 0) return c;
     const auto samples = reader->lengthInSamples;
-    length = (double) samples / rate;
-    const int channels = std::min (2, (int) reader->numChannels);
+    c.rate = reader->sampleRate;
+    c.length = (double) samples / c.rate;
 
-    if (length < 20)
+    if (c.length < 20)
     {
         // Short files play from memory: instant start, and the file is not held open,
         // so a DAW or Explorer can move or replace it while it is selected here.
-        juce::AudioBuffer<float> data (channels, (int) samples);
-        reader->read (&data, 0, (int) samples, 0, true, true);
-        source = std::make_unique<juce::MemoryAudioSource> (data, true, looping);
-        transport.setSource (source.get(), 0, nullptr, rate, 2);
+        juce::AudioBuffer<float> data (std::min (2, (int) reader->numChannels), (int) samples);
+        for (int at = 0; at < (int) samples; at += 65536)
+        {
+            if (request != ticket) return {};
+            reader->read (&data, at, std::min (65536, (int) samples - at), at, true, true);
+        }
+        c.source = std::make_unique<juce::MemoryAudioSource> (data, true, false);
     }
     else
     {
-        source = std::make_unique<juce::AudioFormatReaderSource> (reader.release(), true);
-        source->setLooping (looping);
-        transport.setSource (source.get(), 65536, &readAhead, rate, 2);
+        c.source = std::make_unique<juce::AudioFormatReaderSource> (reader.release(), true);
+        c.stream = true;
     }
-    return true;
+    return c;
+}
+
+void Player::load (const Sample& s, std::function<void (bool)> done)
+{
+    clear();
+    const int ticket = request;
+    juce::WeakReference<Player> weak (this);
+    loader.addJob ([this, weak, s, ticket, font = soundFont, done = std::move (done)]() mutable
+    {
+        if (request != ticket) return;          // scrolled past before its turn came
+        if (onDiskUse) onDiskUse (true);
+        auto clip = std::make_shared<Clip> (open (s, ticket, std::move (font)));
+        if (onDiskUse) onDiskUse (false);
+        juce::MessageManager::callAsync ([weak, clip, ticket, done = std::move (done)]
+        {
+            if (weak == nullptr || weak->request != ticket) return;
+            auto& p = *weak;
+            if (clip->source == nullptr) return done (false);
+            p.source = std::move (clip->source); p.notes = std::move (clip->notes); p.length = clip->length;
+            p.source->setLooping (p.looping);
+            p.transport.setSource (p.source.get(), clip->stream ? 65536 : 0, clip->stream ? &p.readAhead : nullptr, clip->rate, 2);
+            done (true);
+        });
+    });
 }
 
 void Player::play (bool fromStart)

@@ -1,22 +1,24 @@
 #include "UI/MainComponent.h"
+#include <chrono>
+#include <thread>
 
 namespace cw
 {
 class Window final : public juce::DocumentWindow
 {
 public:
-    Window (Database& db, juce::PropertiesFile& settings)
+    Window (const juce::File& library, juce::PropertiesFile& settings)
         : juce::DocumentWindow ("Cratewell", theme().back, allButtons), store (settings)
     {
         setUsingNativeTitleBar (true);
         setResizable (true, false); setResizeLimits (900, 560, 10000, 10000);
-        main = new MainComponent (db, settings);
+        main = new MainComponent (library, settings);
         main->setSize (1280, 780);
         setContentOwned (main, true);
         if (! restoreWindowStateFromString (settings.getValue ("window"))) centreWithSize (getWidth(), getHeight());
         setVisible (true);
     }
-    ~Window() override { store.setValue ("window", getWindowStateAsString()); }
+    void saveState() { store.setValue ("window", getWindowStateAsString()); }
     void closeButtonPressed() override { juce::JUCEApplication::getInstance()->systemRequestedQuit(); }
     MainComponent* main;
 private:
@@ -43,26 +45,37 @@ public:
 
         juce::PropertiesFile::Options o; o.millisecondsBeforeSaving = 1000;
         settings = std::make_unique<juce::PropertiesFile> (data.getChildFile ("Cratewell.settings"), o);
-        database = std::make_unique<Database> (data.getChildFile ("Library.db"));
         look = std::make_unique<LookAndFeel>();
         juce::LookAndFeel::setDefaultLookAndFeel (look.get());
-        if (const auto r = database->open(); r.failed())
+        const auto library = data.getChildFile ("Library.db");
+        if (const auto r = Database (library).open(); r.failed())
         {
             juce::AlertWindow::showAsync (juce::MessageBoxOptions().withTitle ("Cratewell could not open its library")
-                .withMessage (r.getErrorMessage() + "\n\nThe file is:\n" + data.getChildFile ("Library.db").getFullPathName()).withButton ("Close"), [this] (int) { quit(); });
+                .withMessage (r.getErrorMessage() + "\n\nThe file is:\n" + library.getFullPathName()).withButton ("Close"), [this] (int) { quit(); });
             return;
         }
         applyTheme();
-        window = std::make_unique<Window> (*database, *settings);
+        window = std::make_unique<Window> (library, *settings);
         window->main->themeChanged();
+        window->main->start();
         tips = std::make_unique<juce::TooltipWindow> (nullptr, 600);
         juce::Desktop::getInstance().addDarkModeSettingListener (this);
         if (args.containsOption ("--add")) window->main->addFolder (juce::File::getCurrentWorkingDirectory().getChildFile (args.getValueForOption ("--add").unquoted()));
     }
+    void systemRequestedQuit() override
+    {
+        // Settings are saved first and everything is asked to stop. A drive or sound driver that
+        // never answers could still hold a thread, so after a few seconds the process ends anyway.
+        // The library is safe either way: SQLite completes or undoes whatever was being written.
+        if (window != nullptr) { window->saveState(); window->main->prepareToQuit(); window->setVisible (false); }
+        if (settings != nullptr) settings->saveIfNeeded();
+        std::thread ([] { std::this_thread::sleep_for (std::chrono::seconds (6)); juce::Process::terminate(); }).detach();
+        quit();
+    }
     void shutdown() override
     {
         juce::Desktop::getInstance().removeDarkModeSettingListener (this);
-        tips.reset(); window.reset(); database.reset();
+        tips.reset(); window.reset();
         if (settings != nullptr) settings->saveIfNeeded();
         settings.reset();
         juce::LookAndFeel::setDefaultLookAndFeel (nullptr);
@@ -82,7 +95,6 @@ private:
     }
     juce::String forcedTheme;
     std::unique_ptr<juce::PropertiesFile> settings;
-    std::unique_ptr<Database> database;
     std::unique_ptr<LookAndFeel> look;
     std::unique_ptr<Window> window;
     std::unique_ptr<juce::TooltipWindow> tips;

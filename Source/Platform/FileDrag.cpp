@@ -56,12 +56,12 @@ namespace
 
 juce::File prepareForDrag (const Sample& s, const DragOptions& options)
 {
-    const juce::File original (s.path);
+    const juce::File original (s.path());
     const bool merge = options.mergeMidi && s.midiChannels > 1;
     if (! s.isMidi() || (s.ext == "mid" && ! merge)) return original;
 
     // One folder per source file and version, so equal names from different packs never collide.
-    const auto id = juce::String::toHexString ((s.path + juce::String (s.modified) + (merge ? "1" : "")).hashCode64());
+    const auto id = juce::String::toHexString ((s.path() + juce::String (s.modified) + (merge ? "1" : "")).hashCode64());
     const auto copy = dragFolder().getChildFile (id).getChildFile (s.name + ".mid");
     if (copy.existsAsFile()) return copy;
     copy.getParentDirectory().createDirectory();

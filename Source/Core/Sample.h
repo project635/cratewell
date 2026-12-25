@@ -1,5 +1,6 @@
 #pragma once
 #include <juce_core/juce_core.h>
+#include <memory>
 #include <vector>
 
 namespace cw
@@ -22,7 +23,10 @@ namespace key
 struct Sample
 {
     juce::int64 id = 0;
-    juce::String path, name, folder, ext;   // name has no extension; ext is lower case without the dot
+    // The path is kept in parts. Files in one folder share one copy of its text, which matters
+    // when a library holds a million of them.
+    juce::String folder, name, extension;   // folder has no trailing slash; extension as written, no dot
+    juce::String ext;                       // lower-case extension
     juce::int64 size = 0, modified = 0;     // modified in ms since 1970
     bool analysed = false, failed = false, favourite = false;
 
@@ -43,15 +47,21 @@ struct Sample
     /** Audio: 96 peak heights. MIDI: up to 96 notes as start, length, pitch. All values 0-255. */
     std::vector<juce::uint8> thumb;
 
+    juce::String path() const;
     bool isMidi() const         { return ext == "mid" || ext == "midi"; }
     juce::String badge() const;             // "WAV", "MIDI"...
 };
 
-/** Sets path and the name, folder and extension that come from it. */
+using SamplePtr = std::shared_ptr<const Sample>;
+
+/** Splits a full path into the sample's folder, name and extension. */
 void setPath (Sample&, const juce::String& fullPath);
 
 /** File types that are indexed. Some are listed and draggable but cannot be decoded for preview. */
 bool isSupported (const juce::String& extension);
+/** Text that sorts names the way people expect: "Kick 2" before "Kick 10", ignoring case. */
+std::string naturalKey (const juce::String&);
+
 juce::String className (SoundClass);
 juce::String originName (Origin);
 juce::String formatLength (double seconds);

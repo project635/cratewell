@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(Cratewell VERSION 0.9.0 LANGUAGES C CXX)
+project(Cratewell VERSION 0.9.1 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -32,7 +32,8 @@ set(CW_CORE
     Source/Core/Analysis.cpp
     Source/Core/Database.cpp
     Source/Core/Scanner.cpp
-    Source/Core/Query.cpp)
+    Source/Core/Query.cpp
+    Source/Core/LibraryEngine.cpp)
 
 # Zero means "unknown" throughout and is only ever assigned exactly, so comparing with it is safe.
 if(NOT MSVC)
@@ -58,7 +59,6 @@ target_sources(Cratewell PRIVATE
     Source/Audio/Player.cpp
     Source/Platform/FileDrag.cpp
     Source/UI/Theme.cpp
-    Source/UI/LibraryModel.cpp
     Source/UI/Sidebar.cpp
     Source/UI/SampleTable.cpp
     Source/UI/PlayerPanel.cpp
@@ -75,7 +75,7 @@ if(CW_BUILD_TESTS)
     enable_testing()
     juce_add_console_app(CoreTests)
     target_sources(CoreTests PRIVATE Tests/CoreTests.cpp ${CW_CORE}
-        Source/Audio/MidiPreview.cpp Source/Platform/FileDrag.cpp Source/UI/LibraryModel.cpp)
+        Source/Audio/MidiPreview.cpp Source/Platform/FileDrag.cpp)
     if(WIN32)
         target_sources(CoreTests PRIVATE Source/Platform/DragOut.cpp)
         target_link_libraries(CoreTests PRIVATE ole32 shell32 uuid)

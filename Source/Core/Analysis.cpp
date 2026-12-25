@@ -431,9 +431,9 @@ int detectNote (const std::vector<float>& x)
 //==============================================================================
 namespace
 {
-    void analyseAudio (Sample& s, juce::AudioFormatManager& formats, double oneShotSeconds, bool freeBpm, bool freeKey)
+    void analyseAudio (Sample& s, juce::AudioFormatManager& formats, double oneShotSeconds, bool freeBpm, bool freeKey, const std::function<bool()>& stop)
     {
-        const juce::File file (s.path);
+        const juce::File file (s.path());
         std::unique_ptr<juce::AudioFormatReader> reader (formats.createReaderFor (file));
         if (reader == nullptr || reader->lengthInSamples <= 0 || reader->sampleRate <= 0 || reader->numChannels == 0) { s.failed = true; return; }
 
@@ -456,6 +456,7 @@ namespace
 
         for (juce::int64 pos = 0; pos < total; pos += block)
         {
+            if (stop && stop()) return;
             const auto n = (int) std::min<juce::int64> (block, total - pos);
             if (! reader->read (buf.getArrayOfWritePointers(), channels, pos, n)) break;
             loudness.add (buf.getArrayOfReadPointers(), channels, n);
@@ -509,7 +510,7 @@ namespace
 
     void analyseMidi (Sample& s, bool freeBpm, bool freeKey)
     {
-        juce::FileInputStream in { juce::File (s.path) };
+        juce::FileInputStream in { juce::File (s.path()) };
         juce::MidiFile midi;
         if (! in.openedOk() || ! midi.readFrom (in)) { s.failed = true; return; }
 
@@ -594,7 +595,7 @@ namespace
     }
 }
 
-void analyseFile (Sample& s, juce::AudioFormatManager& formats, double oneShotSeconds)
+void analyseFile (Sample& s, juce::AudioFormatManager& formats, double oneShotSeconds, const std::function<bool()>& stop)
 {
     const bool freeBpm = s.bpmOrigin != Origin::user, freeKey = s.keyOrigin != Origin::user;
     if (freeBpm) { s.bpm = 0; s.bpmOrigin = Origin::none; }
@@ -602,7 +603,8 @@ void analyseFile (Sample& s, juce::AudioFormatManager& formats, double oneShotSe
     s.failed = false; s.timeSignature.clear();
 
     if (s.isMidi()) analyseMidi (s, freeBpm, freeKey);
-    else            analyseAudio (s, formats, oneShotSeconds, freeBpm, freeKey);
+    else            analyseAudio (s, formats, oneShotSeconds, freeBpm, freeKey, stop);
+    if (stop && stop()) return;
 
     s.analysed = true;
     if (! s.classByUser) s.soundClass = classify (s, oneShotSeconds);

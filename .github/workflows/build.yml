@@ -26,17 +26,47 @@ jobs:
       - name: Core tests
         run: ctest --test-dir build -C Release --output-on-failure
 
-      - name: Start-up check
+      - name: Make a large sample drive
+        shell: python
+        run: |
+          # 100,000 files in 5,000 folders. NTFS allows 1,023 links per file, hence the many sources.
+          import math, os, struct, wave
+          os.makedirs("smoke/src", exist_ok=True)
+          for n in range(120):
+              with wave.open(f"smoke/src/{n}.wav", "wb") as w:
+                  w.setnchannels(1); w.setsampwidth(2); w.setframerate(44100)
+                  w.writeframes(b"".join(struct.pack("<h", int(20000 * math.exp(-i / 2000) * math.sin(i * (0.02 + n / 2000)))) for i in range(8000)))
+          for d in range(5000):
+              folder = f"smoke/music/Producer {d % 20}/Pack Vol {d // 20}"
+              os.makedirs(folder, exist_ok=True)
+              for i in range(20):
+                  k = d * 20 + i
+                  os.link(f"smoke/src/{k % 120}.wav", f"{folder}/Kick One Shot {k}.wav")
+
+      - name: Start, close and reopen on the large drive
         shell: pwsh
         run: |
-          # Starts the real app on a small library and makes sure it is still running and has scanned it.
-          New-Item -ItemType Directory -Force smoke\music | Out-Null
-          Copy-Item C:\Windows\Media\*.wav smoke\music -ErrorAction SilentlyContinue
-          $p = Start-Process "build\Cratewell_artefacts\Release\Cratewell.exe" -ArgumentList '--data=smoke\data','--add=smoke\music' -PassThru
-          Start-Sleep 12
-          if ($p.HasExited) { Write-Error "Cratewell closed with code $($p.ExitCode)"; exit 1 }
-          if (-not (Test-Path smoke\data\Library.db)) { Write-Error "No library was created"; exit 1 }
-          Stop-Process $p
+          # The window must appear quickly, keep responding during a scan, and really close. Twice,
+          # because reopening an existing library is a different path from the first run.
+          $exe = "build\Cratewell_artefacts\Release\Cratewell.exe"
+          foreach ($run in @(@('--data=smoke\data', '--add=smoke\music'), @('--data=smoke\data'))) {
+            $p = Start-Process $exe -ArgumentList $run -PassThru
+            $clock = [Diagnostics.Stopwatch]::StartNew()
+            while ($clock.Elapsed.TotalSeconds -lt 15) { $p.Refresh(); if ($p.HasExited -or $p.MainWindowHandle -ne 0) { break }; Start-Sleep -Milliseconds 100 }
+            if ($p.HasExited) { Write-Error "Cratewell closed with code $($p.ExitCode)"; exit 1 }
+            if ($p.MainWindowHandle -eq 0) { Write-Error "No window after 15 seconds"; exit 1 }
+            Write-Host "Window after $([int]$clock.ElapsedMilliseconds) ms"
+            for ($i = 0; $i -lt 40; $i++) {
+              Start-Sleep -Milliseconds 500; $p.Refresh()
+              if ($p.HasExited) { Write-Error "Closed by itself with code $($p.ExitCode)"; exit 1 }
+              if (-not $p.Responding) { Write-Error "Stopped responding after $($i / 2) seconds"; exit 1 }
+            }
+            Write-Host "Memory $([int]($p.WorkingSet64 / 1MB)) MB"
+            $clock.Restart(); [void]$p.CloseMainWindow()
+            if (-not $p.WaitForExit(12000)) { Write-Error "Did not close"; $p.Kill(); exit 1 }
+            Write-Host "Closed in $([int]$clock.ElapsedMilliseconds) ms"
+          }
+          python -c "import sqlite3; n = sqlite3.connect('smoke/data/Library.db').execute('select count(*), sum(analysed), sum(failed) from samples').fetchone(); print('files, analyzed, failed:', n); assert n[0] == 100000 and n[1] > 0 and n[2] == 0"
 
       - name: Build installer (Inno Setup)
         shell: pwsh
