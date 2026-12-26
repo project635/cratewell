@@ -18,6 +18,13 @@ juce::File dragFolder();
     ".midi" gets a ".mid" copy because FL Studio refuses the longer extension. */
 juce::File prepareForDrag (const Sample&, const DragOptions&);
 
-/** Starts a system drag. "finished" is called on the message thread. */
-bool startFileDrag (const juce::StringArray& paths, juce::Component& source, const DragOptions&, std::function<void()> finished);
+enum class DragOutcome
+{
+    done,           // taken, cancelled, or let go over our own window
+    refused,        // let go over another program that did not take the files
+    failed          // the drag could not start
+};
+
+/** Starts a system drag once the current mouse event is over. "finished" is called on the message thread. */
+bool startFileDrag (const juce::StringArray& paths, juce::Component& source, const DragOptions&, std::function<void (DragOutcome)> finished);
 }

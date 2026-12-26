@@ -68,6 +68,17 @@ jobs:
           }
           python -c "import sqlite3; n = sqlite3.connect('smoke/data/Library.db').execute('select count(*), sum(analysed), sum(failed) from samples').fetchone(); print('files, analyzed, failed:', n); assert n[0] == 100000 and n[1] > 0 and n[2] == 0"
 
+      - name: Drag a file into another program
+        shell: pwsh
+        run: |
+          # Real mouse input against the real app, in both drag styles.
+          $exe = "build\Cratewell_artefacts\Release\Cratewell.exe"
+          & build\Release\DragTest.exe 4 340 150 $exe --data=smoke\data
+          if ($LASTEXITCODE -ne 0) { Write-Error "Standard drag did not arrive"; exit 1 }
+          (Get-Content smoke\data\Cratewell.settings -Raw) -replace '</PROPERTIES>', '<VALUE name="explorerDrag" val="1"/></PROPERTIES>' | Set-Content smoke\data\Cratewell.settings
+          & build\Release\DragTest.exe 4 340 150 $exe --data=smoke\data
+          if ($LASTEXITCODE -ne 0) { Write-Error "Explorer-style drag did not arrive"; exit 1 }
+
       - name: Build installer (Inno Setup)
         shell: pwsh
         run: |

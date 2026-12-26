@@ -16,9 +16,9 @@ Cratewell never changes, moves or renames your samples.
 Find a sound
 
   To find                               Do this
-  ------------------------------------- ----------------------------------------
+  ------------------------------------- --------------------------------------------------------------------------------
   One-shots, loops, MIDI or favorites   Choose a view at the top left
-  Everything in one pack                Click its folder in the tree
+  Everything in one pack                Click its folder in the tree. Then click One-shots, Loops or MIDI to narrow it
   A word in a name or folder            Type it in the search box
   A tempo                               Type 92, 90-100 or >120 in the BPM box
   A key or length                       Use the menus above the list
@@ -46,8 +46,9 @@ Drag one row, or select several with Shift or Ctrl and drag them together. You c
 the file name at the bottom left.
 
 -   FL Studio does not accept the .midi extension, so Cratewell hands it a .mid copy.
--   Serato Studio reads only the first channel of a MIDI file. For files with several channels, turn
-    on Settings > Dragging into a DAW > Merge multi-channel MIDI.
+-   Serato Studio takes files from other programs in its Library: drop them on the file list or on a
+    crate. It reads only the first channel of a MIDI file. For files with several channels, turn on
+    Settings > Dragging into a DAW > Merge multi-channel MIDI.
 -   If a drop is refused, make sure neither program is running as administrator. Then try
     Explorer-style drag in the same menu.
 

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(Cratewell VERSION 0.9.1 LANGUAGES C CXX)
+project(Cratewell VERSION 0.9.2 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -84,4 +84,10 @@ if(CW_BUILD_TESTS)
     target_link_libraries(CoreTests PRIVATE cw_sqlite juce::juce_audio_formats juce::juce_dsp juce::juce_gui_basics
         juce::juce_recommended_config_flags juce::juce_recommended_warning_flags)
     add_test(NAME CoreTests COMMAND CoreTests)
+    if(WIN32)       # needs a desktop and the built app, so the workflow runs it
+        add_executable(DragTest Tests/DragTest.cpp)
+        target_compile_definitions(DragTest PRIVATE UNICODE _UNICODE)
+        target_link_libraries(DragTest PRIVATE ole32 shell32 user32 uuid)
+        set_target_properties(DragTest PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/$<CONFIG>")
+    endif()
 endif()

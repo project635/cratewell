@@ -2,7 +2,6 @@
  #define NOMINMAX 1
  #include "DragOut.h"
  #include <ole2.h>
- #include <thread>
 #endif
 #include "FileDrag.h"
 #include <juce_audio_basics/juce_audio_basics.h>
@@ -69,7 +68,7 @@ juce::File prepareForDrag (const Sample& s, const DragOptions& options)
     return ok ? copy : original;
 }
 
-bool startFileDrag (const juce::StringArray& paths, juce::Component& source, const DragOptions& options, std::function<void()> finished)
+bool startFileDrag (const juce::StringArray& paths, juce::Component& source, const DragOptions& options, std::function<void (DragOutcome)> finished)
 {
    #if JUCE_WINDOWS
     std::vector<std::wstring> wide;
@@ -80,20 +79,21 @@ bool startFileDrag (const juce::StringArray& paths, juce::Component& source, con
     const auto method = options.explorerStyle && oneFolder ? dragout::Method::explorer : dragout::Method::fileList;
     const auto window = static_cast<HWND> (source.getWindowHandle());
 
-    // OLE runs its own mouse loop. On a separate thread, as JUCE itself does, the window keeps painting.
-    std::thread ([wide = std::move (wide), method, window, finished = std::move (finished)]
+    // This must stay on the message thread. Windows tracks the mouse button per thread: on a new
+    // thread the button reads as up, so the drag ends as a drop before it has left our window.
+    // OLE's own loop keeps dispatching messages, so the window still paints. JUCE has already
+    // called OleInitialize here.
+    return juce::MessageManager::callAsync ([wide = std::move (wide), method, window, finished = std::move (finished)]
     {
-        if (SUCCEEDED (OleInitialize (nullptr)))
-        {
-            dragout::dragFiles (window, wide, method);
-            OleUninitialize();
-        }
-        juce::MessageManager::callAsync (finished);
-    }).detach();
-    return true;
+        const auto r = dragout::dragFiles (window, wide, method);
+        POINT at {}; GetCursorPos (&at);
+        const bool overUs = GetAncestor (WindowFromPoint (at), GA_ROOT) == GetAncestor (window, GA_ROOT);
+        finished (FAILED (r.code) ? DragOutcome::failed
+                                  : r.dropped && r.effect == DROPEFFECT_NONE && ! overUs ? DragOutcome::refused : DragOutcome::done);
+    });
    #else
     juce::ignoreUnused (options);
-    return juce::DragAndDropContainer::performExternalDragDropOfFiles (paths, false, &source, std::move (finished));
+    return juce::DragAndDropContainer::performExternalDragDropOfFiles (paths, false, &source, [finished = std::move (finished)] { finished (DragOutcome::done); });
    #endif
 }
 }

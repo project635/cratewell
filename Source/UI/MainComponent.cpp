@@ -141,6 +141,7 @@ void MainComponent::themeChanged() { sendLookAndFeelChange(); search.applyColour
 void MainComponent::updateQuery()
 {
     if (! ready) return;
+    dragNote.clear();
     Query q;
     q.view = sidebar.getView(); q.folder = sidebar.getFolder();
     if (typeBox.getSelectedId() > 1) q.types.add (typeBox.getText().toLowerCase());
@@ -234,6 +235,7 @@ void MainComponent::edit (std::vector<juce::int64> ids, std::function<void (Samp
 void MainComponent::dragOut (std::vector<SamplePtr> files)
 {
     if (draggingOut) return;
+    dragNote.clear(); repaint (statusArea);
     const DragOptions options { settings.getBoolValue ("explorerDrag"), settings.getBoolValue ("mergeMidi") };
     juce::StringArray paths; int missing = 0;
     for (auto& s : files)
@@ -247,7 +249,14 @@ void MainComponent::dragOut (std::vector<SamplePtr> files)
     playerPanel.stopPlaying();      // so the preview does not play over the DAW
     draggingOut = true;
     juce::WeakReference<MainComponent> weak (this);
-    if (! startFileDrag (paths, *this, options, [weak] { if (weak != nullptr) weak->draggingOut = false; })) draggingOut = false;
+    if (! startFileDrag (paths, *this, options, [weak] (DragOutcome how)
+    {
+        if (weak == nullptr) return;
+        weak->draggingOut = false;
+        if (how == DragOutcome::refused) weak->dragNote = "That spot does not take files. In Serato Studio, drop on the Library's file list.";
+        if (how == DragOutcome::failed)  weak->dragNote = "Windows could not start the drag. Try the other drag style in Settings.";
+        weak->repaint (weak->statusArea);
+    })) draggingOut = false;
 }
 
 void MainComponent::askForBpm (std::vector<juce::int64> ids, double current)
@@ -416,18 +425,19 @@ void MainComponent::paint (Graphics& g)
     g.setColour (t.text); g.setFont (uiFont (21, true)); g.drawText ("Cratewell", title, Justification::centredLeft);
 
     String status;
-    if (progress.running) status = progress.total > 0 ? progress.note + " " + withCommas (progress.done) + " of " + withCommas (progress.total) : progress.note;
+    if (dragNote.isNotEmpty()) status = dragNote;
+    else if (progress.running) status = progress.total > 0 ? progress.note + " " + withCommas (progress.done) + " of " + withCommas (progress.total) : progress.note;
     else if (notice.isNotEmpty()) status = notice;
     else if (total > 0) status = table.numRows() == total ? withCommas (total) + " files" : withCommas (table.numRows()) + " of " + withCommas (total) + " files";
     auto area = statusArea;
-    if (progress.running && progress.total > 0)
+    if (dragNote.isEmpty() && progress.running && progress.total > 0)
     {
         const auto bar = area.removeFromRight (90).toFloat().withSizeKeepingCentre (90, 5);
         area.removeFromRight (10);
         g.setColour (t.line); g.fillRoundedRectangle (bar, 2.5f);
         g.setColour (t.accent); g.fillRoundedRectangle (bar.withWidth (bar.getWidth() * (float) progress.done / (float) progress.total), 2.5f);
     }
-    g.setColour (notice.isNotEmpty() && ! progress.running ? t.accent : t.text); g.setFont (uiFont (13.5f));
+    g.setColour (dragNote.isNotEmpty() || (notice.isNotEmpty() && ! progress.running) ? t.accent : t.text); g.setFont (uiFont (13.5f));
     g.drawFittedText (status, area, Justification::centredRight, 2, 0.9f);
 
     if (firstFolder.isVisible())
@@ -446,7 +456,13 @@ void MainComponent::paintOverChildren (Graphics& g)
     if (table.isVisible() && table.numRows() == 0 && (! loaded || total > 0 || ! progress.running))
     {
         g.setFont (uiFont (15)); g.setColour (t.soft);
-        g.drawText (! loaded ? "Opening your library..." : total == 0 ? "No audio or MIDI files were found in your folders" : "Nothing matches these filters", listArea, Justification::centred);
+        String text = "Nothing matches these filters";
+        if (sidebar.getFolder().isNotEmpty() && sidebar.getView() != View::all)
+        {
+            const char* const what[] { "files", "one-shots", "loops", "MIDI files", "favorites" };
+            text = "No " + String (what[(int) sidebar.getView()]) + " to show in this folder. Click All files to see everything in it.";
+        }
+        g.drawText (! loaded ? "Opening your library..." : total == 0 ? "No audio or MIDI files were found in your folders" : text, listArea, Justification::centred);
     }
     if (dropHover)
     {

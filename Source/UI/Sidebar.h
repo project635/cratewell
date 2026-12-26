@@ -25,6 +25,7 @@ private:
     class ViewButton;
     class FolderItem;
     void choose (const juce::String& path);
+    void setView (View);
 
     juce::OwnedArray<ViewButton> views;
     juce::TreeView tree;

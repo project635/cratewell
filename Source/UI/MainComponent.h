@@ -62,7 +62,7 @@ private:
     std::unique_ptr<juce::FileChooser> chooser;
 
     Scanner::Progress progress;
-    juce::String notice;
+    juce::String notice, dragNote;             // dragNote shows even during a scan, until the next action
     juce::Rectangle<int> statusArea, searchIcon, listArea, titleArea;
     bool draggingOut = false, dropHover = false, loaded = false, ready = false, quitting = false;
     int total = 0;

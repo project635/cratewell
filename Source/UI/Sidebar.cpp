@@ -65,8 +65,7 @@ Sidebar::Sidebar()
         b->setToggleState (v == view, juce::dontSendNotification);
         b->onClick = [this, b]
         {
-            view = b->which;
-            for (auto* o : views) o->setToggleState (o == b, juce::dontSendNotification);
+            setView (b->which);
             if (onChange) onChange();
         };
         addAndMakeVisible (b);
@@ -78,7 +77,19 @@ Sidebar::Sidebar()
 }
 Sidebar::~Sidebar() { tree.setRootItem (nullptr); }
 
-void Sidebar::choose (const String& path) { folder = path; tree.repaint(); if (onChange) onChange(); }
+void Sidebar::choose (const String& path)
+{
+    // The numbers in the tree count every file, so opening a folder must show every file.
+    // Picking a view afterwards narrows the folder.
+    if (path.isNotEmpty()) setView (View::all);
+    folder = path; tree.repaint();
+    if (onChange) onChange();
+}
+void Sidebar::setView (View v)
+{
+    view = v;
+    for (auto* b : views) b->setToggleState (b->which == v, juce::dontSendNotification);
+}
 void Sidebar::selectAllFolders()          { folder.clear(); tree.repaint(); }
 
 void Sidebar::update (const LibraryView& library)
